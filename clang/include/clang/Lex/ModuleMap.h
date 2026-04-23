@@ -584,8 +584,19 @@ public:
   /// Create new submodule, assuming it does not exist. This function can only
   /// be called when it is guaranteed that this submodule does not exist yet.
   /// The parameters have same semantics as \c ModuleMap::findOrCreateModule.
+  /// The new module gets \p VisibilityID if provided, otherwise the visibility
+  /// ID reserved for it by its external submodule source or a fresh one.
   Module *createModule(StringRef Name, Module *Parent, bool IsFramework,
-                       bool IsExplicit);
+                       bool IsExplicit,
+                       std::optional<unsigned> VisibilityID = std::nullopt);
+
+  /// Reserve a contiguous block of VisibilityIDs for lazily-loaded submodules.
+  /// Returns the base ID of the reserved range.
+  unsigned reserveVisibilityIDs(unsigned N) {
+    unsigned Base = NumCreatedModules;
+    NumCreatedModules += N;
+    return Base;
+  }
 
   /// Create a global module fragment for a C++ module unit.
   ///

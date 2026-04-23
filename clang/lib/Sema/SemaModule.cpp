@@ -495,7 +495,7 @@ Sema::ActOnModuleDecl(SourceLocation StartLoc, SourceLocation ModuleLoc,
     // Sequence initialization of the imported module before that of the current
     // module, if any.
     Context.addModuleInitializer(ModuleScopes.back().Module, Import);
-    Mod->Imports.push_back(Interface); // As if we imported it.
+    Mod->addImport(Interface); // As if we imported it.
     // Also save this as a shortcut to checking for decls in the interface
     ThePrimaryInterface = Interface;
     // If we made an implicit import of the module interface, then return the
@@ -721,9 +721,9 @@ DeclResult Sema::ActOnModuleImport(SourceLocation StartLoc,
     // Note that we don't need to add re-exported module to Imports field
     // since `Exports` implies the module is imported already.
     if (ExportLoc.isValid() || getEnclosingExportDecl(Import))
-      getCurrentModule()->Exports.emplace_back(Mod, false);
+      getCurrentModule()->addExport({Mod, false});
     else
-      getCurrentModule()->Imports.push_back(Mod);
+      getCurrentModule()->addImport(Mod);
   }
 
   HadImportedNamedModules = true;

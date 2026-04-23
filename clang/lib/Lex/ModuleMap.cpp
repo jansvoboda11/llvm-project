@@ -770,14 +770,21 @@ ModuleMap::findOrCreateModuleForHeaderInUmbrellaDir(FileEntryRef File) {
       // the directory of the umbrella header and the directory where
       // the actual header is located.
       bool Explicit = UmbrellaModule->InferExplicitSubmodules;
+      auto FindOrCreateSubmodule = [&](StringRef Name, Module *Parent) {
+        // Deserialize the submodule if it comes from an AST file, instead of
+        // creating a separate Module object for it.
+        if (Module *Existing = lookupModuleQualified(Name, Parent))
+          return Existing;
+        return findOrCreateModuleFirst(Name, Parent, /*IsFramework=*/false,
+                                       Explicit);
+      };
 
       for (DirectoryEntryRef SkippedDir : llvm::reverse(SkippedDirs)) {
         // Find or create the module that corresponds to this directory name.
         SmallString<32> NameBuf;
         StringRef Name = sanitizeFilenameAsIdentifier(
             llvm::sys::path::stem(SkippedDir.getName()), NameBuf);
-        Result = findOrCreateModuleFirst(Name, Result, /*IsFramework=*/false,
-                                         Explicit);
+        Result = FindOrCreateSubmodule(Name, Result);
         setInferredModuleAllowedBy(Result, UmbrellaModuleMap);
 
         // Associate the module and the directory.
@@ -786,22 +793,21 @@ ModuleMap::findOrCreateModuleForHeaderInUmbrellaDir(FileEntryRef File) {
         // If inferred submodules export everything they import, add a
         // wildcard to the set of exports.
         if (UmbrellaModule->InferExportWildcard && Result->Exports.empty())
-          Result->Exports.push_back(Module::ExportDecl(nullptr, true));
+          Result->addExport(Module::ExportDecl(nullptr, true));
       }
 
       // Infer a submodule with the same name as this header file.
       SmallString<32> NameBuf;
       StringRef Name = sanitizeFilenameAsIdentifier(
                          llvm::sys::path::stem(File.getName()), NameBuf);
-      Result = findOrCreateModuleFirst(Name, Result, /*IsFramework=*/false,
-                                       Explicit);
+      Result = FindOrCreateSubmodule(Name, Result);
       setInferredModuleAllowedBy(Result, UmbrellaModuleMap);
       Result->addTopHeader(File);
 
       // If inferred submodules export everything they import, add a
       // wildcard to the set of exports.
       if (UmbrellaModule->InferExportWildcard && Result->Exports.empty())
-        Result->Exports.push_back(Module::ExportDecl(nullptr, true));
+        Result->addExport(Module::ExportDecl(nullptr, true));
     } else {
       // Record each of the directories we stepped through as being part of
       // the module we found, since the umbrella header covers them all.
@@ -957,7 +963,7 @@ Module *ModuleMap::findOrInferSubmodule(Module *Parent, StringRef Name) {
   Result->InferSubmodules = Parent->InferSubmodules;
   Result->InferExportWildcard = Parent->InferExportWildcard;
   if (Result->InferExportWildcard)
-    Result->Exports.push_back(Module::ExportDecl(nullptr, true));
+    Result->addExport(Module::ExportDecl(nullptr, true));
   return Result;
 }
 
@@ -993,13 +999,24 @@ std::pair<Module *, bool> ModuleMap::findOrCreateModule(StringRef Name,
 }
 
 Module *ModuleMap::createModule(StringRef Name, Module *Parent,
-                                bool IsFramework, bool IsExplicit) {
-  assert(!lookupModuleQualified(Name, Parent).getExisting() &&
-         "Creating duplicate submodule");
+                                bool IsFramework, bool IsExplicit,
+                                std::optional<unsigned> VisibilityID) {
+  ModuleRef ResultRef = lookupModuleQualified(Name, Parent);
+  assert(!ResultRef.getExisting() && "Creating duplicate submodule");
+
+  // If this submodule hasn't been deserialized yet (or failed to), ASTReader
+  // might have reserved its visibility ID and propagated visibility through it
+  // already.
+  if (!VisibilityID)
+    if (ExternalSubmoduleSource *Source = ResultRef.getExternalSource())
+      if (uint64_t ExternalID = ResultRef.getExternalID())
+        VisibilityID = Source->getSubmoduleVisibilityID(ExternalID);
+  if (!VisibilityID)
+    VisibilityID = NumCreatedModules++;
 
   Module *Result = new (ModulesAlloc.Allocate())
       Module(ModuleConstructorTag{}, Name, SourceLocation(), Parent,
-             IsFramework, IsExplicit, NumCreatedModules++);
+             IsFramework, IsExplicit, *VisibilityID);
   if (!Parent) {
     if (LangOpts.CurrentModule == Name)
       SourceModule = Result;
@@ -1254,7 +1271,7 @@ Module *ModuleMap::inferFrameworkModule(DirectoryEntryRef FrameworkDir,
                              RelativePath);
 
   // export *
-  Result->Exports.push_back(Module::ExportDecl(nullptr, true));
+  Result->addExport(Module::ExportDecl(nullptr, true));
 
   // module * { export * }
   Result->InferSubmodules = true;
@@ -1684,7 +1701,7 @@ bool ModuleMap::resolveExports(Module *Mod, bool Complain) {
   for (auto &UE : Unresolved) {
     Module::ExportDecl Export = resolveExport(Mod, UE, Complain);
     if (Export.first || Export.second)
-      Mod->Exports.push_back(Export);
+      Mod->addExport(Export);
     else
       Mod->UnresolvedExports.push_back(UE);
   }
@@ -1713,7 +1730,7 @@ bool ModuleMap::resolveConflicts(Module *Mod, bool Complain) {
       Module::Conflict Conflict;
       Conflict.Other = OtherMod;
       Conflict.Message = UC.Message;
-      Mod->Conflicts.push_back(Conflict);
+      Mod->addConflict(std::move(Conflict));
     } else
       Mod->UnresolvedConflicts.push_back(UC);
   }
