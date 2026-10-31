@@ -26,7 +26,7 @@ bool TreeSchema::isNode(const ObjectProxy &Node) const {
   if (Node.getNumReferences() < 1)
     return false;
 
-  // If can't load the first ref, consume error and return false.
+  // Check whether the first ref matches the tree-kind marker ref.
   auto FirstRef = Node.getReference(0);
   return FirstRef == getKindRef();
 }
