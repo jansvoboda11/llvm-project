@@ -550,3 +550,18 @@ TEST(CASFileSystemTest, print) {
     EXPECT_TRUE(Printed.consume_back("/t3/t2/d2\n")) << Printed;
   }
 }
+
+TEST(CASFileSystemTest, invalidRootTree) {
+  std::unique_ptr<ObjectStore> CAS = createInMemoryCAS();
+  ASSERT_TRUE(CAS);
+
+  // A plain blob isn't a tree node. Pointing a filesystem's root at one
+  // models CAS-level data corruption (or a hostile/buggy tree producer).
+  // CASFileSystem::loadDirectory() used to call report_fatal_error() on this
+  // condition, aborting the whole process; it should report a graceful
+  // Error through createCASFileSystem() instead.
+  ObjectRef NotATree = createBlobUnchecked(*CAS, "not a tree");
+  Expected<std::unique_ptr<vfs::FileSystem>> CASFS =
+      createCASFileSystem(*CAS, CAS->getID(NotATree), sys::path::Style::posix);
+  ASSERT_THAT_ERROR(CASFS.takeError(), Failed());
+}

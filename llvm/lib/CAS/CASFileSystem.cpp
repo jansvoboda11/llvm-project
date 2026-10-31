@@ -260,9 +260,9 @@ Error CASFileSystem::loadDirectory(DirectoryEntry &Parent) {
 
   TreeSchema Schema(DB);
   if (!Schema.isNode(*Object))
-    report_fatal_error(
-        createStringError(inconvertibleErrorCode(),
-                          "invalid tree '" + Object->getID().toString() + "'"));
+    return createStringError(inconvertibleErrorCode(),
+                             "invalid tree '" + Object->getID().toString() +
+                                 "'");
 
   // Lock and check for a race.
   Directory::Writer W(D);
