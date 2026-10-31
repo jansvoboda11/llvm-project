@@ -13,6 +13,7 @@
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/VirtualOutputBackend.h"
+#include <mutex>
 
 namespace llvm {
 namespace cas {
@@ -31,7 +32,10 @@ public:
     ObjectRef Object;
   };
 
-  SmallVector<OutputFile> takeOutputs() { return std::move(Outputs); }
+  SmallVector<OutputFile> takeOutputs() {
+    std::lock_guard<std::mutex> Lock(OutputsMutex);
+    return std::move(Outputs);
+  }
 
   /// Add a CAS object to the path in the output backend.
   void addObject(StringRef Path, ObjectRef Object);
@@ -54,6 +58,7 @@ public:
 
 private:
   SmallVector<OutputFile> Outputs;
+  std::mutex OutputsMutex;
   ObjectStore &CAS;
   std::shared_ptr<ObjectStore> OwnedCAS;
 };

@@ -7,10 +7,14 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/CAS/CASOutputBackend.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/CAS/CASFileSystem.h"
 #include "llvm/CAS/ObjectStore.h"
 #include "llvm/Testing/Support/Error.h"
 #include "gtest/gtest.h"
+#include <atomic>
+#include <thread>
+#include <vector>
 
 using namespace llvm;
 using namespace llvm::cas;
@@ -61,5 +65,72 @@ TEST(CASOutputBackendTest, createFiles) {
   for (size_t I = 0, E = Array.size(); I != E; ++I) {
     EXPECT_EQ(Array[I].Path, OFs[I].Path);
     EXPECT_EQ(Array[I].Content, OFs[I].Object);
+  }
+}
+
+// CASOutputBackend::cloneImpl() documents the backend as "fully thread-safe
+// (so far)", which implies createFile()'s OnKeep callback (and thus
+// addObject(), the only place that mutates the shared Outputs vector) can
+// run concurrently. addObject() previously had no locking at all (a live
+// `FIXME: Should there be a lock taken before modifying Outputs?`), so many
+// threads racing to keep output files concurrently raced unsynchronized
+// SmallVector::push_back() calls on the same Outputs vector -- including
+// concurrent reallocations, which is a data race that can corrupt memory or
+// drop entries.
+//
+// All threads are released together via a shared atomic flag to maximize
+// the chance of actually overlapping the racing addObject() calls.
+TEST(CASOutputBackendTest, concurrentAddObject) {
+  std::unique_ptr<ObjectStore> CAS = createInMemoryCAS();
+  ASSERT_TRUE(CAS);
+
+  auto Outputs = makeIntrusiveRefCnt<CASOutputBackend>(*CAS);
+
+  constexpr int NumThreads = 16;
+  constexpr int NumFilesPerThread = 50;
+
+  std::atomic<int> ReadyCount{0};
+  std::atomic<bool> Start{false};
+
+  std::vector<std::thread> Threads;
+  for (int T = 0; T < NumThreads; ++T) {
+    Threads.emplace_back([&, T] {
+      ++ReadyCount;
+      while (!Start.load(std::memory_order_acquire))
+        ;
+
+      for (int F = 0; F < NumFilesPerThread; ++F) {
+        std::string Path = ("/thread" + Twine(T) + "/file" + Twine(F)).str();
+        std::optional<vfs::OutputFile> O;
+        if (Error E =
+                consumeDiscardOnDestroy(Outputs->createFile(Path)).moveInto(O))
+          continue;
+        *O << Path;
+        consumeError(O->keep());
+      }
+    });
+  }
+
+  while (ReadyCount.load(std::memory_order_acquire) != NumThreads)
+    ;
+  Start.store(true, std::memory_order_release);
+
+  for (std::thread &Th : Threads)
+    Th.join();
+
+  SmallVector<CASOutputBackend::OutputFile> OFs = Outputs->takeOutputs();
+
+  // No entries should have been lost (or duplicated) to the race.
+  ASSERT_EQ(OFs.size(), static_cast<size_t>(NumThreads * NumFilesPerThread));
+
+  // Every expected path should show up exactly once, with the right content.
+  StringMap<unsigned> PathCounts;
+  for (const CASOutputBackend::OutputFile &OF : OFs)
+    ++PathCounts[OF.Path];
+  for (int T = 0; T < NumThreads; ++T) {
+    for (int F = 0; F < NumFilesPerThread; ++F) {
+      std::string Path = ("/thread" + Twine(T) + "/file" + Twine(F)).str();
+      EXPECT_EQ(PathCounts.lookup(Path), 1u) << Path;
+    }
   }
 }

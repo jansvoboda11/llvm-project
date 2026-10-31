@@ -64,6 +64,6 @@ CASOutputBackend::createFileImpl(StringRef ResolvedPath,
 }
 
 void CASOutputBackend::addObject(StringRef Path, ObjectRef Object) {
-  // FIXME: Should there be a lock taken before modifying Outputs?
+  std::lock_guard<std::mutex> Lock(OutputsMutex);
   Outputs.push_back({std::string(Path), Object});
 }
