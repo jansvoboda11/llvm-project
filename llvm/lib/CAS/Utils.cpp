@@ -7,12 +7,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/CAS/Utils.h"
-#include "llvm/BinaryFormat/Magic.h"
 #include "llvm/CAS/ObjectStore.h"
 #include "llvm/CAS/TreeSchema.h"
-#include "llvm/Support/MemoryBufferRef.h"
 #include "llvm/Support/Path.h"
-#include "llvm/Support/StringSaver.h"
 
 using namespace llvm;
 using namespace llvm::cas;
