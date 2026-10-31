@@ -22,13 +22,16 @@ namespace llvm::cas {
 // representing the root of the filesystem (that may otherwise spread
 // across multiple trees / drives) and the path handling to be more
 // uniform with the Posix systems. These convert paths between them.
+//
+// This unconditionally prepends exactly one backslash and getFilePath()
+// unconditionally strips exactly one, so the pair round-trips correctly
+// no matter how many leading backslashes \p FilePath itself has -- this
+// matters because Windows UNC paths (\\server\share\x) and root-relative
+// paths (\foo) already start with one or two backslashes of their own.
 // TODO: Reassess this way of handling multiple roots for Windows later.
 inline std::string getTreePath(StringRef FilePath, sys::path::Style PathStyle) {
-  if (sys::path::is_style_windows(PathStyle)) {
-    assert(FilePath[0] != '\\');
-    std::string TreePath = "\\" + std::string(FilePath);
-    return TreePath;
-  }
+  if (sys::path::is_style_windows(PathStyle))
+    return "\\" + FilePath.str();
   return FilePath.str();
 }
 

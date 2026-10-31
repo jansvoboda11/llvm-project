@@ -9,6 +9,8 @@
 #include "llvm/CAS/TreeSchema.h"
 #include "llvm/CAS/HierarchicalTreeBuilder.h"
 #include "llvm/CAS/ObjectStore.h"
+#include "llvm/CAS/TreePath.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Testing/Support/Error.h"
 #include "gtest/gtest.h"
 
@@ -260,4 +262,26 @@ TEST(TreeSchemaTest, walkFileTreeRecursively) {
         return Error::success();
       });
   EXPECT_THAT_ERROR(std::move(E), Succeeded());
+}
+
+static void expectTreePathRoundTrip(StringRef FilePath) {
+  std::string TreePath = getTreePath(FilePath, sys::path::Style::windows);
+  StringRef Restored = getFilePath(TreePath, sys::path::Style::windows);
+  EXPECT_EQ(FilePath, Restored);
+}
+
+TEST(TreeSchemaTest, TreePathWindowsRoundTrip) {
+  // Ordinary drive-letter absolute path: regression coverage for the
+  // already-working case.
+  expectTreePathRoundTrip("C:\\foo\\bar");
+
+  // Root-relative path with no drive letter. Also starts with a backslash,
+  // like a UNC path does.
+  expectTreePathRoundTrip("\\foo\\bar");
+
+  // UNC path (e.g. a mapped network share). getTreePath() used to assert
+  // that the input never starts with a backslash, which is false for UNC
+  // paths, causing a crash (or silent corruption in NDEBUG builds).
+  expectTreePathRoundTrip("\\\\server\\share\\x");
+  expectTreePathRoundTrip("\\\\server\\share");
 }
