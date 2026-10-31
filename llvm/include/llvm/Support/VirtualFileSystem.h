@@ -334,7 +334,7 @@ public:
   /// Gets access to the directory entry for \p Path. Among other things, this
   /// exposes the filesystem tree's actual path to \p Path.
   ///
-  /// If \p FollowSymlinks and \p Path refers to a symbol link, this returns
+  /// If \p FollowSymlinks and \p Path refers to a symbolic link, this returns
   /// the directory entry for the link's target, evaluated recursively (as if
   /// calling \a getRealPath()). Otherwise, it returns the entry for the
   /// symbolic link itself (as if \a getRealPath() had been called only on the
@@ -365,7 +365,7 @@ public:
   /// Impl to avoid virtual/default parameter shenanigans)?
   virtual Expected<const CachedDirectoryEntry *>
   getDirectoryEntry(const Twine &Path, bool FollowSymlinks) const {
-    // FIXME: Consider providing a defualt imlementation that calls \a
+    // FIXME: Consider providing a default implementation that calls \a
     // getRealPath() on the parent path and reappending the filename (assuming
     // it exists).
     return createFileError(Path, make_error_code(std::errc::not_supported));
