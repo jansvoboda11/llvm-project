@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/CAS/CachingOnDiskFileSystem.h"
+#include "llvm/CAS/FileSystemCache.h"
 #include "llvm/CAS/ObjectStore.h"
 #include "llvm/CAS/TreeSchema.h"
 #include "llvm/Support/Errc.h"
@@ -37,6 +38,25 @@ using llvm::unittest::TempLink;
 // scope for this series. This is a deliberate, temporary coverage gap to be
 // restored once CASFSBuilder/PrefixMapper land as part of a later stage
 // (IncludeTree production).
+
+// NOTE on Windows/UNC path coverage: CachingOnDiskFileSystem hardcodes
+// sys::path::Style::native in initializeWorkingDirectory() (see
+// CachingOnDiskFileSystem.cpp) with no constructor or factory parameter to
+// override it. So there is no way to construct an instance of this class
+// with Style::windows on a non-Windows host, and thus no way to exercise
+// *this class's* real-filesystem behavior (the 10 getFilePath()/
+// getTreePath() call sites that work against real on-disk paths) with
+// Windows-style/UNC paths from here -- that would need an actual Windows
+// host. The one piece of Windows-path logic all 10 of those call sites
+// route through -- llvm::cas::getTreePath()/getFilePath() in TreePath.h --
+// already has dedicated Style::windows coverage, including UNC paths, in
+// TreeSchemaTest.TreePathWindowsRoundTrip. What's feasible and added here
+// instead is host-independent coverage of PathStorage
+// (llvm/CAS/FileSystemCache.h), the other Windows-aware, disk-independent
+// helper several of this file's call sites construct (e.g. the
+// TreePathStorage locals) to canonicalize a path's slash direction before
+// use -- see CachingOnDiskFileSystemTest.PathStorageWindowsCanonicalization
+// below.
 
 namespace {
 
@@ -603,5 +623,26 @@ TEST(CachingOnDiskFileSystemTest, TreeBuilderPushTracksSymlinkTarget) {
   EXPECT_TRUE(FoundTarget);
 }
 #endif
+
+// See the NOTE on Windows/UNC path coverage near the top of this file: this
+// class can't be constructed with Style::windows on a non-Windows host, so
+// this tests the one disk-independent, Windows-aware helper several of its
+// call sites rely on instead -- PathStorage's slash canonicalization.
+TEST(CachingOnDiskFileSystemTest, PathStorageWindowsCanonicalization) {
+  // Forward slashes (and a drive letter) get canonicalized to backslashes.
+  cas::PathStorage MixedSlashes(StringRef("C:/foo/bar"),
+                                sys::path::Style::windows);
+  EXPECT_EQ(MixedSlashes.Path, "C:\\foo\\bar");
+
+  // A UNC path with mixed slash directions is fully canonicalized too,
+  // without disturbing the leading "\\\\" UNC marker.
+  cas::PathStorage UNC(StringRef("//server/share\\x"),
+                       sys::path::Style::windows);
+  EXPECT_EQ(UNC.Path, "\\\\server\\share\\x");
+
+  // Non-Windows styles are passed through unchanged.
+  cas::PathStorage Posix(StringRef("/foo/bar"), sys::path::Style::posix);
+  EXPECT_EQ(Posix.Path, "/foo/bar");
+}
 
 } // namespace
