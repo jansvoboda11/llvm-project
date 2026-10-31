@@ -113,4 +113,4 @@ template <> struct DenseMapInfo<cas::CASConfiguration> {
 };
 
 } // namespace llvm
-#endif
+#endif // LLVM_CAS_CASCONFIGURATION_H
