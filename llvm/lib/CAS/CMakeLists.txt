@@ -10,6 +10,7 @@ add_llvm_component_library(LLVMCAS
   BuiltinUnifiedCASDatabases.cpp
   CASNodeSchema.cpp
   DatabaseFile.cpp
+  FileSystemCache.cpp
   HierarchicalTreeBuilder.cpp
   InMemoryCAS.cpp
   MappedFileRegionArena.cpp
