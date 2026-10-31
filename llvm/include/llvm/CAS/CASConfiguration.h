@@ -67,8 +67,12 @@ public:
   /// Create CASConfiguration from recurively search config file from a path.
   ///
   /// Returns the path to configuration file and its corresponding
-  /// CASConfiguration.
-  LLVM_ABI static std::optional<std::pair<std::string, CASConfiguration>>
+  /// CASConfiguration, or \a std::nullopt if no ".cas-config" file is found
+  /// anywhere from \p Path up to the filesystem root. A ".cas-config" file
+  /// that exists but fails to parse is a reported error, not treated as
+  /// missing.
+  LLVM_ABI static llvm::Expected<
+      std::optional<std::pair<std::string, CASConfiguration>>>
   createFromSearchConfigFile(
       StringRef Path,
       llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> VFS = nullptr);

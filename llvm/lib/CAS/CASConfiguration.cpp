@@ -90,7 +90,7 @@ CASConfiguration::createFromConfig(StringRef Content) {
   return Config;
 }
 
-std::optional<std::pair<std::string, CASConfiguration>>
+Expected<std::optional<std::pair<std::string, CASConfiguration>>>
 CASConfiguration::createFromSearchConfigFile(
     StringRef Path, IntrusiveRefCntPtr<vfs::FileSystem> VFS) {
   if (!VFS)
@@ -111,12 +111,21 @@ CASConfiguration::createFromSearchConfigFile(
       continue;
     }
 
-    auto Config = createFromConfig((*Buffer)->getBuffer());
-    if (!Config) {
-      consumeError(Config.takeError());
+    // An empty (or whitespace-only) config file is treated the same as a
+    // missing one -- it's not valid JSON, but there's nothing to typo
+    // either, so silently continuing the search up the directory tree is
+    // reasonable. Anything else that fails to parse, though, is a real
+    // error to report: unlike a missing file, it's not safe to silently
+    // keep walking up and pretend a malformed config wasn't there.
+    StringRef Content = (*Buffer)->getBuffer();
+    if (Content.trim().empty()) {
       Path = sys::path::parent_path(Path);
       continue;
     }
+
+    auto Config = createFromConfig(Content);
+    if (!Config)
+      return createFileError(ConfigPath, Config.takeError());
     return std::pair{ConfigPath.str().str(), *Config};
   }
   return std::nullopt;
