@@ -11,8 +11,7 @@
 
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/FunctionExtras.h"
-#include "llvm/ADT/ScopeExit.h"
-#include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringMapEntry.h"
 #include "llvm/CAS/CASReference.h"
 #include "llvm/Support/AlignOf.h"
 #include "llvm/Support/Allocator.h"
@@ -44,7 +43,7 @@ struct PathStorage {
   void assign(const Twine &InputPath,
               sys::path::Style Style = sys::path::Style::native) {
     if (is_style_windows(Style)) {
-      // Canonicalize to backslahes
+      // Canonicalize to backslashes
       InputPath.toVector(Storage);
       llvm::sys::path::make_preferred(Storage, Style);
       Path = Storage.str();
@@ -56,7 +55,7 @@ struct PathStorage {
   void assign(StringRef InputPath,
               sys::path::Style Style = sys::path::Style::native) {
     if (is_style_windows(Style)) {
-      // Canonicalize to backslahes
+      // Canonicalize to backslashes
       Storage = InputPath;
       llvm::sys::path::make_preferred(Storage, Style);
       Path = Storage.str();
