@@ -8,7 +8,11 @@ add_llvm_component_library(LLVMCAS
   BuiltinCAS.cpp
   BuiltinObjectHasher.cpp
   BuiltinUnifiedCASDatabases.cpp
+  CASConfiguration.cpp
+  CASFileSystem.cpp
   CASNodeSchema.cpp
+  CASOutputBackend.cpp
+  CASProvidingFileSystem.cpp
   DatabaseFile.cpp
   FileSystemCache.cpp
   HierarchicalTreeBuilder.cpp

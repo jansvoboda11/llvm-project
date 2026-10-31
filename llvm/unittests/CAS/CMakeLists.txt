@@ -38,8 +38,13 @@ set(LLVM_LINK_COMPONENTS
 
 add_llvm_unittest(CASTests
   ActionCacheTest.cpp
+  CASConfigurationTest.cpp
+  CASFileSystemTest.cpp
+  CASOutputBackendTest.cpp
+  CASProvidingFileSystemTest.cpp
   CASTestConfig.cpp
   FileSystemCacheTest.cpp
+  HierarchicalTreeBuilderTest.cpp
   NamedValuesSchemaTest.cpp
   ObjectStoreTest.cpp
   OnDiskCommonUtils.cpp
