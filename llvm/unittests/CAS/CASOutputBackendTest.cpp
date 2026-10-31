@@ -37,7 +37,9 @@ TEST(CASOutputBackendTest, createFiles) {
   std::string RelativePath = "relative/path/./2";
   std::string WindowsPath = "c:\\windows/path";
 
-  // FIXME: Add test of duplicate paths. Maybe could error at createFile()...
+  // Duplicate paths are allowed (see also
+  // CASOutputBackendTest.duplicatePaths below): AbsolutePath1 is written
+  // twice here, and both writes are expected to show up in takeOutputs().
   struct OutputDescription {
     ObjectProxy Content;
     std::string Path;
@@ -66,6 +68,50 @@ TEST(CASOutputBackendTest, createFiles) {
     EXPECT_EQ(Array[I].Path, OFs[I].Path);
     EXPECT_EQ(Array[I].Content, OFs[I].Object);
   }
+}
+
+// CASOutputBackend has no notion of a "file system" with unique paths --
+// createFileImpl()/addObject() don't check for or reject an already-used
+// path, and neither does the base vfs::OutputBackend::createFile(). So
+// writing (and keeping) the same output path more than once with different
+// content is not an error: both writes are independently recorded, in
+// call order, as separate entries in takeOutputs(). A caller that wants
+// "last write wins" semantics for a given path gets that for free by
+// taking the last matching entry, since nothing is deduplicated or
+// dropped along the way.
+TEST(CASOutputBackendTest, duplicatePaths) {
+  std::unique_ptr<ObjectStore> CAS = createInMemoryCAS();
+  ASSERT_TRUE(CAS);
+
+  auto Outputs = makeIntrusiveRefCnt<CASOutputBackend>(*CAS);
+
+  std::optional<ObjectProxy> Content1;
+  std::optional<ObjectProxy> Content2;
+  ASSERT_THAT_ERROR(CAS->createProxy({}, "content1").moveInto(Content1),
+                    Succeeded());
+  ASSERT_THAT_ERROR(CAS->createProxy({}, "content2").moveInto(Content2),
+                    Succeeded());
+
+  std::string Path = "/same/path";
+  auto writeAndKeep = [&](ObjectProxy Content) {
+    std::optional<vfs::OutputFile> O;
+    ASSERT_THAT_ERROR(
+        consumeDiscardOnDestroy(Outputs->createFile(Path)).moveInto(O),
+        Succeeded());
+    *O << Content.getData();
+    ASSERT_THAT_ERROR(O->keep(), Succeeded());
+  };
+
+  // Write the same path twice, with different content each time.
+  writeAndKeep(*Content1);
+  writeAndKeep(*Content2);
+
+  SmallVector<CASOutputBackend::OutputFile> OFs = Outputs->takeOutputs();
+  ASSERT_EQ(OFs.size(), 2u);
+  EXPECT_EQ(OFs[0].Path, Path);
+  EXPECT_EQ(*Content1, OFs[0].Object);
+  EXPECT_EQ(OFs[1].Path, Path);
+  EXPECT_EQ(*Content2, OFs[1].Object);
 }
 
 // CASOutputBackend::cloneImpl() documents the backend as "fully thread-safe
