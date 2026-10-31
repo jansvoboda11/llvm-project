@@ -547,4 +547,61 @@ TEST(CachingOnDiskFileSystemTest, caseSensitivityDir) {
 }
 #endif
 
+#ifndef _WIN32
+// Disabled on Windows. As the create_link uses a hard link on Windows,
+// TempLink will fail if the target doesn't exist.
+//
+// CachingOnDiskFileSystem::TreeBuilder::push() resolves a symlink's target
+// via a second lookupPath() call, inside the worklist loop, whose argument
+// labels are permuted relative to lookupPath()'s declared parameter order
+// (see the near-identical, correctly-ordered call just above it in the same
+// function). This test exercises exactly that path: trackNewAccesses() a
+// scope, then push() a symlink via a TreeBuilder, and confirm the symlink's
+// *target* -- not just the symlink itself -- shows up as a tracked access.
+TEST(CachingOnDiskFileSystemTest, TreeBuilderPushTracksSymlinkTarget) {
+  TempDir TestDir("caching-on-disk-file-system-test", /*Unique=*/true);
+  IntrusiveRefCntPtr<cas::CachingOnDiskFileSystem> FS =
+      cantFail(cas::createCachingOnDiskFileSystem(cas::createInMemoryCAS()));
+
+  TempFile Target(TestDir.path("target"), "", "content");
+  TempLink Link(Target.path(), TestDir.path("link"));
+
+  // TreeBuilder::push() builds a tree out of "what has been read" -- it
+  // never does fresh disk I/O itself (both of its internal lookupPath()
+  // calls pass LookupOnDisk=false) -- so prime the cache by reading
+  // through the symlink once, before tracking starts.
+  ASSERT_TRUE(static_cast<bool>(FS->status(Link.path())));
+
+  FS->trackNewAccesses();
+
+  std::unique_ptr<cas::CachingOnDiskFileSystem::TreeBuilder> Builder =
+      FS->createTreeBuilder();
+  ASSERT_THAT_ERROR(Builder->push(Link.path()), Succeeded());
+
+  std::optional<cas::ObjectProxy> Tree;
+  ASSERT_THAT_ERROR(FS->createTreeFromNewAccesses().moveInto(Tree),
+                    Succeeded());
+
+  // The symlink itself is tracked by the first (correctly-ordered)
+  // lookupPath() call in TreeBuilder::push(). Its target is only reached by
+  // resolving the symlink inside the worklist loop -- the call with the
+  // scrambled argument order -- so it should show up here too.
+  SmallString<128> TargetRealPath;
+  ASSERT_EQ(llvm::sys::fs::real_path(Target.path(), TargetRealPath),
+            std::error_code());
+  bool FoundTarget = false;
+  cas::TreeSchema Schema(FS->getCAS());
+  ASSERT_THAT_ERROR(Schema.walkFileTreeRecursively(
+                        FS->getCAS(), Tree->getRef(),
+                        [&](const cas::NamedTreeEntry &Entry,
+                            std::optional<cas::TreeProxy>) -> Error {
+                          if (Entry.getName() == TargetRealPath)
+                            FoundTarget = true;
+                          return Error::success();
+                        }),
+                    Succeeded());
+  EXPECT_TRUE(FoundTarget);
+}
+#endif
+
 } // namespace

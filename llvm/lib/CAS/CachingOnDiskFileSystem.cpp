@@ -982,9 +982,9 @@ Error CachingOnDiskFileSystemImpl::TreeBuilder::push(const Twine &Path) {
     if (Current->isSymlink()) {
       if (Expected<DirectoryEntry *> ExpectedEntry = FS.lookupPath(
               Current->getTreePath(),
-              /*FollowSymlinks=*/true, /*ForceDisableTracking=*/false,
-              /*NeedContent=*/true,
-              /*LookupOnDisk=*/false, [this](const DirectoryEntry &Entry) {
+              /*FollowSymlinks=*/true, /*LookupOnDisk=*/false,
+              /*ForceDisableTracking=*/false,
+              /*NeedsContent=*/true, [this](const DirectoryEntry &Entry) {
                 // Don't use pushSymlink() here since we
                 // want the final entry too.
                 pushEntry(Entry);
