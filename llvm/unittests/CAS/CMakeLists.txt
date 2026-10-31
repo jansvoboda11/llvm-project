@@ -43,6 +43,7 @@ add_llvm_unittest(CASTests
   CASOutputBackendTest.cpp
   CASProvidingFileSystemTest.cpp
   CASTestConfig.cpp
+  CachingOnDiskFileSystemTest.cpp
   FileSystemCacheTest.cpp
   HierarchicalTreeBuilderTest.cpp
   NamedValuesSchemaTest.cpp

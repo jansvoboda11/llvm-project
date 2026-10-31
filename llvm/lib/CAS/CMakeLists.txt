@@ -13,6 +13,7 @@ add_llvm_component_library(LLVMCAS
   CASNodeSchema.cpp
   CASOutputBackend.cpp
   CASProvidingFileSystem.cpp
+  CachingOnDiskFileSystem.cpp
   DatabaseFile.cpp
   FileSystemCache.cpp
   HierarchicalTreeBuilder.cpp
