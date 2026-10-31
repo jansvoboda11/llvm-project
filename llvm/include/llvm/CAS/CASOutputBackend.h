@@ -20,7 +20,12 @@ namespace cas {
 class ObjectStore;
 class CASID;
 
-/// Handle the cas
+/// A \a vfs::OutputBackend that captures compiler outputs into a CAS
+/// instead of writing them to real files. Each output's bytes are buffered
+/// until \a vfs::OutputFile::keep() is called, at which point they're stored
+/// as a CAS object and the resulting (path, \a ObjectRef) pair is recorded;
+/// \a takeOutputs() hands back the accumulated list, e.g. to build a tree
+/// representing everything a compilation produced.
 class LLVM_ABI CASOutputBackend : public vfs::OutputBackend {
   void anchor() override;
 
