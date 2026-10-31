@@ -42,6 +42,7 @@ add_llvm_unittest(CASTests
   NamedValuesSchemaTest.cpp
   ObjectStoreTest.cpp
   OnDiskCommonUtils.cpp
+  TreeSchemaTest.cpp
 
   ${ONDISK_CAS_TEST_SOURCES}
   ${PLUGIN_CAS_TEST_SOURCES}
