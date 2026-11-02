@@ -2025,6 +2025,13 @@ def UnsafeBufferUsage : DiagGroup<"unsafe-buffer-usage", [UnsafeBufferUsageInCon
 // Warnings and notes InstallAPI verification.
 def InstallAPIViolation : DiagGroup<"installapi-violation">;
 
+// Compile job caching introspection remarks.
+def CompileJobCacheMiss : DiagGroup<"compile-job-cache-miss">;
+def CompileJobCacheHit : DiagGroup<"compile-job-cache-hit">;
+def CompileJobCacheTiming : DiagGroup<"compile-job-cache-timing">;
+def CompileJobCache : DiagGroup<"compile-job-cache", [CompileJobCacheMiss,
+                                                      CompileJobCacheHit]>;
+
 // Warnings related to _BitInt extension
 def BitIntExtension : DiagGroup<"bit-int-extension">;
 

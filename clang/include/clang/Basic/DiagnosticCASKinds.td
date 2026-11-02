@@ -18,5 +18,43 @@ def err_cas_filesystem_cannot_be_initialized : Error<
   "CAS filesystem cannot be initialized from root-id '%0': %1">, DefaultFatal;
 def err_cas_depscan_failed: Error<
   "CAS-based dependency scan failed: %0">, DefaultFatal;
+def err_cas_store: Error<"failed to store to CAS: %0">, DefaultFatal;
+def err_cas_missing_root_id : Error<
+  "CAS missing expected root-id '%0'">, DefaultFatal;
+def err_cas_cannot_parse_input_cache_key : Error<
+  "CAS cannot parse input cache key '%0'">, DefaultFatal;
+def err_cas_cannot_lookup_input_cache_key : Error<
+  "CAS cannot lookup input cache key '%0'">, DefaultFatal;
+def err_cas_missing_input_cache_entry : Error<
+  "CAS missing expected input cache key '%0'">, DefaultFatal;
+
+def warn_clang_cache_disabled_caching: Warning<
+  "caching disabled because %0">,
+  InGroup<DiagGroup<"clang-cache">>;
+def err_caching_backend_fail: Error<
+  "caching backend error: %0">, DefaultFatal;
+
+def remark_compile_job_cache_hit : Remark<
+  "compile job cache hit for '%0' => '%1'">, InGroup<CompileJobCacheHit>;
+def remark_compile_job_cache_miss : Remark<
+  "compile job cache miss for '%0'">, InGroup<CompileJobCacheMiss>;
+def remark_compile_job_cache_miss_result_not_found : Remark<
+  "compile job cache miss for '%0' (result not found: '%1')">,
+  InGroup<CompileJobCacheMiss>;
+def remark_compile_job_cache_backend_output_not_found : Remark<
+  "compile job cache backend did not find output '%0' for key '%1' (output ID: '%2')">,
+  InGroup<CompileJobCacheMiss>;
+def remark_compile_job_cache_skipped : Remark<
+  "compile job cache skipped for '%0'">, InGroup<CompileJobCache>;
+def remark_compile_job_cache_timing_depscan : Remark<
+  "compile job dependency scanning time: %0">, InGroup<CompileJobCacheTiming>;
+def remark_compile_job_cache_timing_backend_key_query : Remark<
+  "compile job cache backend key query time: %0">, InGroup<CompileJobCacheTiming>;
+def remark_compile_job_cache_timing_backend_key_update : Remark<
+  "compile job cache backend key update time: %0">, InGroup<CompileJobCacheTiming>;
+def remark_compile_job_cache_timing_backend_load : Remark<
+  "compile job cache backend load artifacts time: %0">, InGroup<CompileJobCacheTiming>;
+def remark_compile_job_cache_timing_backend_store : Remark<
+  "compile job cache backend store artifacts time: %0">, InGroup<CompileJobCacheTiming>;
 
 } // let Component = "CAS" in
