@@ -1187,4 +1187,75 @@ TEST_F(CommandLineTest, WarningSuppressionMappings) {
   Invocation.generateCC1CommandLine(GeneratedArgs, *this);
   EXPECT_THAT(GeneratedArgs, Contains(StrEq(Args[0])));
 }
+
+TEST_F(CommandLineTest, CASPath) {
+  const char *Args[] = {"-fcas-path", "/tmp/cas"};
+
+  ASSERT_TRUE(CompilerInvocation::CreateFromArgs(Invocation, Args, *Diags));
+  EXPECT_EQ(Invocation.getCASOpts().CASPath, "/tmp/cas");
+
+  Invocation.generateCC1CommandLine(GeneratedArgs, *this);
+  EXPECT_THAT(GeneratedArgs, Contains(StrEq("-fcas-path")));
+  EXPECT_THAT(GeneratedArgs, Contains(StrEq("/tmp/cas")));
+}
+
+TEST_F(CommandLineTest, CASPluginPath) {
+  const char *Args[] = {"-fcas-plugin-path", "/tmp/libCASPlugin.dylib"};
+
+  ASSERT_TRUE(CompilerInvocation::CreateFromArgs(Invocation, Args, *Diags));
+  EXPECT_EQ(Invocation.getCASOpts().PluginPath, "/tmp/libCASPlugin.dylib");
+
+  Invocation.generateCC1CommandLine(GeneratedArgs, *this);
+  EXPECT_THAT(GeneratedArgs, Contains(StrEq("-fcas-plugin-path")));
+  EXPECT_THAT(GeneratedArgs, Contains(StrEq("/tmp/libCASPlugin.dylib")));
+}
+
+TEST_F(CommandLineTest, CASPluginOption) {
+  const char *Args[] = {"-fcas-plugin-option", "key1=value1",
+                        "-fcas-plugin-option", "key2=value2"};
+
+  ASSERT_TRUE(CompilerInvocation::CreateFromArgs(Invocation, Args, *Diags));
+  EXPECT_THAT(Invocation.getCASOpts().PluginOptions,
+              testing::ElementsAre(
+                  std::make_pair(std::string("key1"), std::string("value1")),
+                  std::make_pair(std::string("key2"), std::string("value2"))));
+
+  Invocation.generateCC1CommandLine(GeneratedArgs, *this);
+  EXPECT_THAT(GeneratedArgs, ContainsN(StrEq("-fcas-plugin-option"), 2));
+  EXPECT_THAT(GeneratedArgs, Contains(StrEq("key1=value1")));
+  EXPECT_THAT(GeneratedArgs, Contains(StrEq("key2=value2")));
+}
+
+// Regression/documentation test for a coverage gap flagged in review:
+// -fcas-plugin-option's '='-splitting normalizer
+// (normalizeStringPairVector in CompilerInvocation.cpp) was entirely
+// untested on malformed input. None of the behaviors below are
+// necessarily "correct" in some stricter sense -- a CAS plugin might
+// reasonably want permissive, pass-through semantics for its own
+// options -- but they are the *current*, intentional behavior, and
+// this test exists so that any future change to the normalizer is a
+// deliberate, visible diff here rather than a silent regression.
+TEST_F(CommandLineTest, CASPluginOptionMalformedInput) {
+  const char *Args[] = {
+      // No '=' at all: becomes {"novalue", ""}.
+      "-fcas-plugin-option",
+      "novalue",
+      // More than one '=': splits on the first one only.
+      "-fcas-plugin-option",
+      "key=val1=val2",
+      // Duplicate keys: both entries are preserved verbatim, no dedup.
+      "-fcas-plugin-option",
+      "dup=first",
+      "-fcas-plugin-option",
+      "dup=second",
+  };
+
+  ASSERT_TRUE(CompilerInvocation::CreateFromArgs(Invocation, Args, *Diags));
+  EXPECT_THAT(Invocation.getCASOpts().PluginOptions,
+              testing::ElementsAre(
+                  std::make_pair(std::string("novalue"), std::string("")),
+                  std::make_pair(std::string("key"), std::string("val1=val2")),
+                  std::make_pair(std::string("dup"), std::string("first")),
+                  std::make_pair(std::string("dup"), std::string("second"))));
+}
 } // anonymous namespace
