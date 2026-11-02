@@ -19,6 +19,8 @@
 #include "clang/Basic/FileManager.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/CAS/CASFileSystem.h"
+#include "llvm/CAS/CASReference.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
@@ -135,8 +137,9 @@ void FileManager::addAncestorsAsVirtualDirs(StringRef Path) {
   StringRef OriginalDirName = DirName;
   normalizeCacheKey(DirName, Storage);
 
-  auto &NamedDirEnt = *SeenDirEntries.insert(
-        {DirName, std::errc::no_such_file_or_directory}).first;
+  auto &NamedDirEnt =
+      *SeenDirEntries.insert({DirName, std::errc::no_such_file_or_directory})
+           .first;
 
   // When caching a virtual directory, we always cache its ancestors
   // at the same time.  Therefore, if DirName is already in the cache,
@@ -193,8 +196,8 @@ FileManager::getDirectoryRefImpl(StringRef DirName, bool CacheFailure) {
 
   // Check to see if the directory exists.
   llvm::vfs::Status Status;
-  auto statError = getStatValue(InterndDirName, Status, false,
-                                nullptr /*directory lookup*/);
+  auto statError =
+      getStatValue(InterndDirName, Status, false, nullptr /*directory lookup*/);
   if (statError) {
     // There's no real directory at the given path.
     if (CacheFailure)
@@ -392,8 +395,9 @@ FileEntryRef FileManager::getVirtualFileRef(StringRef Filename, off_t Size,
   ++NumFileLookups;
 
   // See if there is already an entry in the map for an existing file.
-  auto &NamedFileEnt = *SeenFileEntries.insert(
-      {Filename, std::errc::no_such_file_or_directory}).first;
+  auto &NamedFileEnt =
+      *SeenFileEntries.insert({Filename, std::errc::no_such_file_or_directory})
+           .first;
   if (NamedFileEnt.second) {
     FileEntryRef::MapValue Value = *NamedFileEnt.second;
     if (LLVM_LIKELY(isa<FileEntry *>(Value.V)))
@@ -421,11 +425,10 @@ FileEntryRef FileManager::getVirtualFileRef(StringRef Filename, off_t Size,
   llvm::vfs::Status Status;
   const char *InterndFileName = NamedFileEnt.first().data();
   if (!getStatValue(InterndFileName, Status, true, nullptr)) {
-    Status = llvm::vfs::Status(
-      Status.getName(), Status.getUniqueID(),
-      llvm::sys::toTimePoint(ModificationTime),
-      Status.getUser(), Status.getGroup(), Size,
-      Status.getType(), Status.getPermissions());
+    Status = llvm::vfs::Status(Status.getName(), Status.getUniqueID(),
+                               llvm::sys::toTimePoint(ModificationTime),
+                               Status.getUser(), Status.getGroup(), Size,
+                               Status.getType(), Status.getPermissions());
 
     auto &RealFE = UniqueRealFiles[Status.getUniqueID()];
     if (RealFE) {
@@ -456,10 +459,10 @@ FileEntryRef FileManager::getVirtualFileRef(StringRef Filename, off_t Size,
   }
 
   NamedFileEnt.second = FileEntryRef::MapValue(*UFE, *DirInfo);
-  UFE->Size    = Size;
+  UFE->Size = Size;
   UFE->ModTime = ModificationTime;
-  UFE->Dir     = &DirInfo->getDirEntry();
-  UFE->UID     = NextFileUID++;
+  UFE->Dir = &DirInfo->getDirEntry();
+  UFE->UID = NextFileUID++;
   UFE->File.reset();
   return FileEntryRef(NamedFileEnt);
 }
@@ -497,8 +500,8 @@ bool FileManager::fixupRelativePath(const FileSystemOptions &FileSystemOpts,
                                     SmallVectorImpl<char> &Path) {
   StringRef pathRef(Path.data(), Path.size());
 
-  if (FileSystemOpts.WorkingDir.empty()
-      || llvm::sys::path::is_absolute(pathRef))
+  if (FileSystemOpts.WorkingDir.empty() ||
+      llvm::sys::path::is_absolute(pathRef))
     return false;
 
   SmallString<128> NewPath(FileSystemOpts.WorkingDir);
@@ -536,7 +539,8 @@ void FileManager::fillRealPathName(FileEntry *UFE, llvm::StringRef FileName) {
 llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>>
 FileManager::getBufferForFile(FileEntryRef FE, bool isVolatile,
                               bool RequiresNullTerminator,
-                              std::optional<int64_t> MaybeLimit, bool IsText) {
+                              std::optional<int64_t> MaybeLimit, bool IsText,
+                              std::optional<cas::ObjectRef> *CASContents) {
   const FileEntry *Entry = &FE.getFileEntry();
   // If the content is living on the file entry, return a reference to it.
   if (Entry->Content)
@@ -557,27 +561,71 @@ FileManager::getBufferForFile(FileEntryRef FE, bool isVolatile,
   if (Entry->File) {
     auto Result = Entry->File->getBuffer(Filename, FileSize,
                                          RequiresNullTerminator, isVolatile);
+    if (CASContents) {
+      if (auto *CASFile = dyn_cast<llvm::cas::CASBackedFile>(Entry->File.get()))
+        *CASContents = CASFile->getObjectRefForContent();
+      else
+        *CASContents = std::nullopt;
+    }
     Entry->closeFile();
     return Result;
   }
 
   // Otherwise, open the file.
   return getBufferForFileImpl(Filename, FileSize, isVolatile,
-                              RequiresNullTerminator, IsText);
+                              RequiresNullTerminator, IsText, CASContents);
 }
 
 llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>>
-FileManager::getBufferForFileImpl(StringRef Filename, int64_t FileSize,
-                                  bool isVolatile, bool RequiresNullTerminator,
-                                  bool IsText) const {
+FileManager::getBufferForFileImpl(
+    StringRef Filename, int64_t FileSize, bool isVolatile,
+    bool RequiresNullTerminator, bool IsText,
+    std::optional<cas::ObjectRef> *CASContents) const {
+  auto getBufferImpl = [&](StringRef Name)
+      -> llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> {
+    auto F = FS->openFileForRead(Name);
+    if (!F)
+      return F.getError();
+
+    if (CASContents) {
+      if (auto *CASFile = dyn_cast<llvm::cas::CASBackedFile>(F->get()))
+        *CASContents = CASFile->getObjectRefForContent();
+      else
+        *CASContents = std::nullopt;
+    }
+    return (*F)->getBuffer(Name, FileSize, RequiresNullTerminator, isVolatile);
+  };
+
   if (FileSystemOpts.WorkingDir.empty())
-    return FS->getBufferForFile(Filename, FileSize, RequiresNullTerminator,
-                                isVolatile, IsText);
+    return getBufferImpl(Filename);
 
   SmallString<128> FilePath(Filename);
   FixupRelativePath(FilePath);
-  return FS->getBufferForFile(FilePath, FileSize, RequiresNullTerminator,
-                              isVolatile, IsText);
+  return getBufferImpl(FilePath);
+}
+
+llvm::ErrorOr<cas::ObjectRef>
+FileManager::getObjectRefForFileContent(const Twine &Filename) {
+  auto getObjectRefImpl =
+      [&](const Twine &Name) -> llvm::ErrorOr<cas::ObjectRef> {
+    auto F = FS->openFileForRead(Name);
+    if (!F)
+      return F.getError();
+
+    auto *CASFile = dyn_cast<llvm::cas::CASBackedFile>(F->get());
+    if (!CASFile)
+      return std::make_error_code(std::errc::not_supported);
+
+    return CASFile->getObjectRefForContent();
+  };
+
+  if (FileSystemOpts.WorkingDir.empty())
+    return getObjectRefImpl(Filename);
+
+  SmallString<128> FilePath;
+  Filename.toVector(FilePath);
+  FixupRelativePath(FilePath);
+  return getObjectRefImpl(FilePath);
 }
 
 std::error_code FileManager::getStatValue(StringRef Path,
@@ -716,10 +764,10 @@ void FileManager::PrintStats() const {
                << UniqueRealDirs.size() << " real dirs found.\n";
   llvm::errs() << VirtualFileEntries.size() << " virtual files found, "
                << VirtualDirectoryEntries.size() << " virtual dirs found.\n";
-  llvm::errs() << NumDirLookups << " dir lookups, "
-               << NumDirCacheMisses << " dir cache misses.\n";
-  llvm::errs() << NumFileLookups << " file lookups, "
-               << NumFileCacheMisses << " file cache misses.\n";
+  llvm::errs() << NumDirLookups << " dir lookups, " << NumDirCacheMisses
+               << " dir cache misses.\n";
+  llvm::errs() << NumFileLookups << " file lookups, " << NumFileCacheMisses
+               << " file cache misses.\n";
 
   getVirtualFileSystem().visit([](llvm::vfs::FileSystem &VFS) {
     if (auto *T = dyn_cast_or_null<llvm::vfs::TracingFileSystem>(&VFS))
@@ -732,5 +780,5 @@ void FileManager::PrintStats() const {
                    << T->NumIsLocalCalls << " isLocal() calls\n";
   });
 
-  //llvm::errs() << PagesMapped << BytesOfPagesMapped << FSLookups;
+  // llvm::errs() << PagesMapped << BytesOfPagesMapped << FSLookups;
 }

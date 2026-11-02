@@ -42,6 +42,11 @@ public:
 
   virtual void handleContextHash(std::string Hash) = 0;
 
+  /// Called with the CAS ID of the include-tree for the translation unit (or
+  /// module), if include-tree compilation is in use. See
+  /// clang::cas::IncludeTreeRoot.
+  virtual void handleIncludeTreeID(std::string ID) {}
+
   virtual void finishQuery(StringRef ModuleName, bool Success) {}
 };
 } // namespace clang::dependencies

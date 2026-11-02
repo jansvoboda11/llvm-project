@@ -21,6 +21,7 @@
 #include "clang/Basic/Stack.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Basic/Version.h"
+#include "clang/CAS/IncludeTree.h"
 #include "clang/Config/config.h"
 #include "clang/Frontend/ChainedDiagnosticConsumer.h"
 #include "clang/Frontend/FrontendAction.h"
@@ -109,7 +110,8 @@ void CompilerInstance::setVerboseOutputStream(raw_ostream &Value) {
   VerboseOutputStream = &Value;
 }
 
-void CompilerInstance::setVerboseOutputStream(std::unique_ptr<raw_ostream> Value) {
+void CompilerInstance::setVerboseOutputStream(
+    std::unique_ptr<raw_ostream> Value) {
   OwnedVerboseOutputStream.swap(Value);
   VerboseOutputStream = OwnedVerboseOutputStream.get();
 }
@@ -203,9 +205,7 @@ void CompilerInstance::setASTContext(
     getASTConsumer().Initialize(getASTContext());
 }
 
-void CompilerInstance::setSema(Sema *S) {
-  TheSema.reset(S);
-}
+void CompilerInstance::setSema(Sema *S) { TheSema.reset(S); }
 
 void CompilerInstance::setASTConsumer(std::unique_ptr<ASTConsumer> Value) {
   Consumer = std::move(Value);
@@ -339,7 +339,7 @@ static void SetUpDiagnosticLog(DiagnosticOptions &DiagOpts,
 
   // Chain in the diagnostic client which will log the diagnostics.
   auto Logger = std::make_unique<LogDiagnosticPrinter>(*OS, DiagOpts,
-                                                        std::move(StreamOwner));
+                                                       std::move(StreamOwner));
   if (CodeGenOpts)
     Logger->setDwarfDebugFlags(CodeGenOpts->DwarfDebugFlags);
   if (Diags.ownsClient()) {
@@ -625,7 +625,8 @@ struct ReadModuleNames : ASTReaderListener {
         Stack.push_back(M);
         while (!Stack.empty()) {
           Module *Current = Stack.pop_back_val();
-          if (Current->IsUnimportable) continue;
+          if (Current->IsUnimportable)
+            continue;
           Current->IsAvailable = true;
           auto SubmodulesRange = Current->submodules();
           llvm::append_range(Stack, SubmodulesRange);
@@ -719,16 +720,14 @@ IntrusiveRefCntPtr<ASTReader> CompilerInstance::createPCHExternalASTSource(
 
 // Code Completion
 
-static bool EnableCodeCompletion(Preprocessor &PP,
-                                 StringRef Filename,
-                                 unsigned Line,
-                                 unsigned Column) {
+static bool EnableCodeCompletion(Preprocessor &PP, StringRef Filename,
+                                 unsigned Line, unsigned Column) {
   // Tell the source manager to chop off the given file at a specific
   // line and column.
   auto Entry = PP.getFileManager().getOptionalFileRef(Filename);
   if (!Entry) {
     PP.getDiagnostics().Report(diag::err_fe_invalid_code_complete_file)
-      << Filename;
+        << Filename;
     return true;
   }
 
@@ -744,8 +743,8 @@ void CompilerInstance::createCodeCompletionConsumer() {
         getPreprocessor(), Loc.FileName, Loc.Line, Loc.Column,
         getFrontendOpts().CodeCompleteOpts, llvm::outs()));
     return;
-  } else if (EnableCodeCompletion(getPreprocessor(), Loc.FileName,
-                                  Loc.Line, Loc.Column)) {
+  } else if (EnableCodeCompletion(getPreprocessor(), Loc.FileName, Loc.Line,
+                                  Loc.Column)) {
     setCodeCompletionConsumer(nullptr);
     return;
   }
@@ -756,13 +755,9 @@ void CompilerInstance::createFrontendTimer() {
   FrontendTimer.reset(new llvm::Timer("frontend", "Front end", *timerGroup));
 }
 
-CodeCompleteConsumer *
-CompilerInstance::createCodeCompletionConsumer(Preprocessor &PP,
-                                               StringRef Filename,
-                                               unsigned Line,
-                                               unsigned Column,
-                                               const CodeCompleteOptions &Opts,
-                                               raw_ostream &OS) {
+CodeCompleteConsumer *CompilerInstance::createCodeCompletionConsumer(
+    Preprocessor &PP, StringRef Filename, unsigned Line, unsigned Column,
+    const CodeCompleteOptions &Opts, raw_ostream &OS) {
   if (EnableCodeCompletion(PP, Filename, Line, Column))
     return nullptr;
 
@@ -916,6 +911,67 @@ llvm::cas::ActionCache &CompilerInstance::getOrCreateActionCache() {
   return *ActionCache;
 }
 
+void CompilerInstance::initializeDelayedInputFileFromCAS() {
+  auto &Opts = Invocation->getFrontendOpts();
+  // Return if no need to initialize or already initialized.
+  //
+  // NOTE: CASInputFileCASID (replaying the main output of a cached
+  // compilation as the input to a later one) is Tier 2b (compile-job caching
+  // proper, not yet implemented here) and deliberately not handled below even
+  // though the FrontendOptions field already exists -- it is simply never set
+  // without that later stage's -fcas-input-file-casid plumbing.
+  if ((Opts.CASIncludeTreeID.empty() && Opts.CASInputFileCASID.empty()) ||
+      !Opts.Inputs.empty())
+    return;
+
+  assert(hasDiagnostics() && "need diagnostics engine for CAS loading");
+
+  // If there is include tree, initialize the inputs from CAS.
+  auto reportError = [&](llvm::Error &&E) {
+    Diagnostics->Report(diag::err_fe_unable_to_load_include_tree)
+        << Opts.CASIncludeTreeID << llvm::toString(std::move(E));
+  };
+  auto &CAS = getOrCreateObjectStore();
+  if (!Opts.CASIncludeTreeID.empty()) {
+    auto ID = CAS.parseID(Opts.CASIncludeTreeID);
+    if (!ID)
+      return reportError(ID.takeError());
+    auto Object = CAS.getReference(*ID);
+    if (!Object)
+      return reportError(llvm::cas::ObjectStore::createUnknownObjectError(*ID));
+    auto Root = cas::IncludeTreeRoot::get(CAS, *Object);
+    if (!Root)
+      return reportError(Root.takeError());
+    auto MainTree = Root->getMainFileTree();
+    if (!MainTree)
+      return reportError(MainTree.takeError());
+    auto BaseFile = MainTree->getBaseFile();
+    if (!BaseFile)
+      return reportError(BaseFile.takeError());
+    auto FilenameBlob = BaseFile->getFilename();
+    if (!FilenameBlob)
+      return reportError(FilenameBlob.takeError());
+
+    auto InputFilename = FilenameBlob->getData();
+
+    if (InputFilename != Module::getModuleInputBufferName()) {
+      Opts.Inputs.emplace_back(Root->getRef(), InputFilename, Opts.DashX,
+                               /*isSystem=*/false);
+    } else {
+      assert(Opts.ProgramAction == frontend::GenerateModule);
+
+      auto Kind = Opts.DashX.withFormat(InputKind::Source);
+      auto Contents = BaseFile->getContents();
+      if (!Contents)
+        return reportError(Contents.takeError());
+      auto Buffer = llvm::MemoryBufferRef(Contents->getData(), InputFilename);
+      Opts.Inputs.emplace_back(Root->getRef(), Buffer, Kind,
+                               (bool)Opts.IsSystemModule);
+    }
+    return;
+  }
+}
+
 std::unique_ptr<raw_pwrite_stream> CompilerInstance::createOutputFile(
     StringRef OutputPath, bool Binary, bool RemoveFileOnSignal,
     bool UseTemporary, bool CreateMissingDirectories, bool SetOnlyIfDifferent) {
@@ -969,7 +1025,7 @@ CompilerInstance::createOutputFileImpl(StringRef OutputPath, bool Binary,
 
 // Initialization Utilities
 
-bool CompilerInstance::InitializeSourceManager(const FrontendInputFile &Input){
+bool CompilerInstance::InitializeSourceManager(const FrontendInputFile &Input) {
   return InitializeSourceManager(Input, getDiagnostics(), getFileManager(),
                                  getSourceManager());
 }
@@ -983,7 +1039,8 @@ bool CompilerInstance::InitializeSourceManager(const FrontendInputFile &Input,
       Input.getKind().getFormat() == InputKind::ModuleMap
           ? Input.isSystem() ? SrcMgr::C_System_ModuleMap
                              : SrcMgr::C_User_ModuleMap
-          : Input.isSystem() ? SrcMgr::C_System : SrcMgr::C_User;
+      : Input.isSystem() ? SrcMgr::C_System
+                         : SrcMgr::C_User;
 
   if (Input.isBuffer()) {
     SourceMgr.setMainFileID(SourceMgr.createFileID(Input.getBuffer(), Kind));
@@ -1573,7 +1630,7 @@ static bool readASTAfterCompileModule(CompilerInstance &ImportingInstance,
   // The ASTReader didn't diagnose the error, so conservatively report it.
   if (ReadResult == ASTReader::Missing || !Diags.hasErrorOccurred())
     Diags.Report(ModuleNameLoc, diag::err_module_not_built)
-      << Module->Name << SourceRange(ImportLoc, ModuleNameLoc);
+        << Module->Name << SourceRange(ImportLoc, ModuleNameLoc);
 
   return false;
 }
@@ -1794,29 +1851,29 @@ static void checkConfigMacro(Preprocessor &PP, StringRef ConfigMacro,
     // This macro was defined on the command line, then #undef'd later.
     // Complain.
     PP.Diag(ImportLoc, diag::warn_module_config_macro_undef)
-      << true << ConfigMacro << Mod->getFullModuleName();
+        << true << ConfigMacro << Mod->getFullModuleName();
     auto LatestDef = LatestLocalMD->getDefinition();
     assert(LatestDef.isUndefined() &&
            "predefined macro went away with no #undef?");
     PP.Diag(LatestDef.getUndefLocation(), diag::note_module_def_undef_here)
-      << true;
+        << true;
     return;
   } else if (!CmdLineDefinition) {
     // There was no definition for this macro in the command line,
     // but there was a local definition. Complain.
     PP.Diag(ImportLoc, diag::warn_module_config_macro_undef)
-      << false << ConfigMacro << Mod->getFullModuleName();
+        << false << ConfigMacro << Mod->getFullModuleName();
     PP.Diag(CurrentDefinition->getDefinitionLoc(),
             diag::note_module_def_undef_here)
-      << false;
+        << false;
   } else if (!CurrentDefinition->isIdenticalTo(*CmdLineDefinition, PP,
                                                /*Syntactically=*/true)) {
     // The macro definitions differ.
     PP.Diag(ImportLoc, diag::warn_module_config_macro_undef)
-      << false << ConfigMacro << Mod->getFullModuleName();
+        << false << ConfigMacro << Mod->getFullModuleName();
     PP.Diag(CurrentDefinition->getDefinitionLoc(),
             diag::note_module_def_undef_here)
-      << false;
+        << false;
   }
 }
 
@@ -1871,7 +1928,7 @@ void CompilerInstance::createASTReader() {
     TheASTReader->setDeserializationListener(
         getASTConsumer().GetASTDeserializationListener());
     getASTContext().setASTMutationListener(
-      getASTConsumer().GetASTMutationListener());
+        getASTConsumer().GetASTMutationListener());
   }
   getASTContext().setExternalSource(TheASTReader);
   if (hasSema())
@@ -2033,16 +2090,15 @@ ModuleLoadResult CompilerInstance::findOrCompileModuleAndReadAST(
   unsigned ARRFlags = Source == MS_ModuleCache
                           ? ASTReader::ARR_OutOfDate | ASTReader::ARR_Missing |
                                 ASTReader::ARR_TreatModuleWithErrorsAsOutOfDate
-                          : Source == MS_PrebuiltModulePath
-                                ? 0
-                                : ASTReader::ARR_ConfigurationMismatch;
-  switch (getASTReader()->ReadAST(ModuleFilename,
-                                  Source == MS_PrebuiltModulePath
-                                      ? serialization::MK_PrebuiltModule
-                                      : Source == MS_ModuleBuildPragma
-                                            ? serialization::MK_ExplicitModule
-                                            : serialization::MK_ImplicitModule,
-                                  ImportLoc, ARRFlags)) {
+                      : Source == MS_PrebuiltModulePath
+                          ? 0
+                          : ASTReader::ARR_ConfigurationMismatch;
+  switch (getASTReader()->ReadAST(
+      ModuleFilename,
+      Source == MS_PrebuiltModulePath  ? serialization::MK_PrebuiltModule
+      : Source == MS_ModuleBuildPragma ? serialization::MK_ExplicitModule
+                                       : serialization::MK_ImplicitModule,
+      ImportLoc, ARRFlags)) {
   case ASTReader::Success: {
     if (M)
       return M;
@@ -2143,8 +2199,7 @@ ModuleLoadResult CompilerInstance::findOrCompileModuleAndReadAST(
 }
 
 ModuleLoadResult
-CompilerInstance::loadModule(SourceLocation ImportLoc,
-                             ModuleIdPath Path,
+CompilerInstance::loadModule(SourceLocation ImportLoc, ModuleIdPath Path,
                              Module::NameVisibilityKind Visibility,
                              bool IsInclusionDirective) {
   // Determine what file we're searching from.
@@ -2378,7 +2433,7 @@ void CompilerInstance::createModuleFromSource(SourceLocation ImportLoc,
   FrontendInputFile Input(
       ModuleMapFileName,
       InputKind(getLanguageFromOptions(Invocation->getLangOpts()),
-                InputKind::ModuleMap, /*Preprocessed*/true));
+                InputKind::ModuleMap, /*Preprocessed*/ true));
 
   std::string NullTerminatedSource(Source.str());
 
@@ -2419,8 +2474,8 @@ void CompilerInstance::makeModuleVisible(Module *Mod,
   TheASTReader->makeModuleVisible(Mod, Visibility, ImportLoc);
 }
 
-GlobalModuleIndex *CompilerInstance::loadGlobalModuleIndex(
-    SourceLocation TriggerLoc) {
+GlobalModuleIndex *
+CompilerInstance::loadGlobalModuleIndex(SourceLocation TriggerLoc) {
   if (getPreprocessor()
           .getHeaderSearchInfo()
           .getSpecificModuleCachePath()
@@ -2466,7 +2521,8 @@ GlobalModuleIndex *CompilerInstance::loadGlobalModuleIndex(
 
     bool RecreateIndex = false;
     for (ModuleMap::module_iterator I = MMap.module_begin(),
-        E = MMap.module_end(); I != E; ++I) {
+                                    E = MMap.module_end();
+         I != E; ++I) {
       Module *TheModule = I->second;
       if (!TheModule->getASTFileKey()) {
         SmallVector<IdentifierLoc, 2> Path;
@@ -2498,15 +2554,13 @@ GlobalModuleIndex *CompilerInstance::loadGlobalModuleIndex(
 }
 
 // Check global module index for missing imports.
-bool
-CompilerInstance::lookupMissingImports(StringRef Name,
-                                       SourceLocation TriggerLoc) {
+bool CompilerInstance::lookupMissingImports(StringRef Name,
+                                            SourceLocation TriggerLoc) {
   // Look for the symbol in non-imported modules, but only if an error
   // actually occurred.
   if (!buildingModule()) {
     // Load global module index, or retrieve a previously loaded one.
-    GlobalModuleIndex *GlobalIndex = loadGlobalModuleIndex(
-      TriggerLoc);
+    GlobalModuleIndex *GlobalIndex = loadGlobalModuleIndex(TriggerLoc);
 
     // Only if we have a global index.
     if (GlobalIndex) {

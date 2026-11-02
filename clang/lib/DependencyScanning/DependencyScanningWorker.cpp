@@ -372,6 +372,11 @@ static void initializeScanCompilerInstance(
     IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS,
     DiagnosticConsumer *DiagConsumer, DependencyScanningService &Service,
     IntrusiveRefCntPtr<DependencyScanningWorkerFilesystem> DepFS) {
+  // Pre-set the shared CAS databases on the scan instance so that code which
+  // calls getOrCreateObjectStore()/getOrCreateActionCache() before
+  // createVirtualFileSystem() gets the correct shared instance.
+  ScanInstance.setCASDatabases(Service.getCAS(), Service.getActionCache());
+
   ScanInstance.setBuildingModule(false);
   ScanInstance.createVirtualFileSystem(FS, DiagConsumer);
   ScanInstance.createDiagnostics(DiagConsumer, /*ShouldOwnClient=*/false);
@@ -393,7 +398,8 @@ createScanCompilerInvocation(const CompilerInvocation &Invocation,
                              DependencyActionController &Controller) {
   auto ScanInvocation = std::make_shared<CompilerInvocation>(Invocation);
 
-  sanitizeDiagOpts(ScanInvocation->getDiagnosticOpts());
+  if (!Service.getOpts().AsCompilation)
+    sanitizeDiagOpts(ScanInvocation->getDiagnosticOpts());
 
   ScanInvocation->getPreprocessorOpts().AllowPCHWithDifferentModulesCachePath =
       true;
@@ -482,7 +488,8 @@ computePrebuiltModulesASTMap(CompilerInstance &ScanInstance,
 }
 
 static std::unique_ptr<DependencyOutputOptions>
-createDependencyOutputOptions(const CompilerInvocation &Invocation) {
+createDependencyOutputOptions(const CompilerInvocation &Invocation,
+                              bool ForceIncludeSystemHeaders) {
   auto Opts = std::make_unique<DependencyOutputOptions>(
       Invocation.getDependencyOutputOpts());
   // We need at least one -MT equivalent for the generator of make dependency
@@ -490,7 +497,11 @@ createDependencyOutputOptions(const CompilerInvocation &Invocation) {
   if (Opts->Targets.empty())
     Opts->Targets = {deduceDepTarget(Invocation.getFrontendOpts().OutputFile,
                                      Invocation.getFrontendOpts().Inputs)};
-  Opts->IncludeSystemHeaders = true;
+  if (ForceIncludeSystemHeaders) {
+    // Only 'Make' scanning needs to force this because that mode depends on
+    // getting the dependencies directly from \p DependencyFileGenerator.
+    Opts->IncludeSystemHeaders = true;
+  }
 
   return Opts;
 }
@@ -779,14 +790,20 @@ class CompilerInstanceWithContext {
       return false;
 
     PrebuiltModuleASTMap = std::move(*MaybePrebuiltModulesASTMap);
-    OutputOpts = createDependencyOutputOptions(*OriginalInvocation);
+    // FIXME: Set ForceIncludeSystemHeaders for Make consumers.
+    OutputOpts = createDependencyOutputOptions(
+        *OriginalInvocation, /*ForceIncludeSystemHeaders=*/false);
 
     // We do not create the target in initializeScanCompilerInstance because
     // setting it here is unique for by-name lookups. We create the target only
     // once here, and the information is reused for all computeDependencies
     // calls. We do not need to call createTarget explicitly if we go through
     // CompilerInstance::ExecuteAction to perform scanning.
-    return CI.createTarget();
+    if (CI.createTarget()) {
+      CI.initializeDelayedInputFileFromCAS();
+      return true;
+    }
+    return false;
   }
 
   bool prescanModulesAsync(AsyncModuleCompiles &Compiles,
@@ -890,13 +907,15 @@ public:
       bool PPFailed = PP.EnterSourceFile(MainFileID, nullptr, SourceLocation());
       assert(!PPFailed && "Preprocess must be able to enter the main file.");
       (void)PPFailed;
-      CB = MDC->getPPCallbacks();
+      CB = PP.getPPCallbacks();
     } else {
       // When SrcLocOffset is non-zero, the preprocessor has already been
       // initialized through a previous call of computeDependencies. We want to
       // preserve the PP's state, hence we do not call EnterSourceFile again.
-      MDC->attachToPreprocessor(PP);
-      CB = MDC->getPPCallbacks();
+      auto DCs = CI.getDependencyCollectors();
+      for (auto &DC : DCs)
+        DC->attachToPreprocessor(PP);
+      CB = PP.getPPCallbacks();
 
       FileID PrevFID;
       SrcMgr::CharacteristicKind FileType =
@@ -932,6 +951,10 @@ public:
         });
     if (!Success)
       return false;
+
+    std::string ID = ModuleInvocation.getFrontendOpts().CASIncludeTreeID;
+    if (!ID.empty())
+      Consumer.handleIncludeTreeID(std::move(ID));
 
     Consumer.handleBuildCommand(
         {CommandLine[0], ModuleInvocation.getCC1CommandLine()});
@@ -986,6 +1009,9 @@ public:
         });
     if (!Success)
       return false;
+    std::string ID = ModuleInvocation.getFrontendOpts().CASIncludeTreeID;
+    if (!ID.empty())
+      Consumer.handleIncludeTreeID(std::move(ID));
     Consumer.handleBuildCommand(
         {Executable.str(), ModuleInvocation.getCC1CommandLine()});
     return true;

@@ -10,9 +10,13 @@
 #define LLVM_CLANG_DEPENDENCYSCANNING_DEPENDENCYSCANNINGSERVICE_H
 
 #include "clang/Basic/AtomicLineLogger.h"
+#include "clang/CAS/CASOptions.h"
 #include "clang/DependencyScanning/DependencyScanningFilesystem.h"
 #include "clang/DependencyScanning/InProcessModuleCache.h"
 #include "llvm/ADT/BitmaskEnum.h"
+#include "llvm/CAS/ActionCache.h"
+
+#include <variant>
 
 namespace clang {
 namespace dependencies {
@@ -56,10 +60,34 @@ enum class ScanningOptimizations {
   // The build system needs to be aware that the current working
   // directory is ignored. Without a good way of notifying the build
   // system, it is less risky to default to off.
-  Default = All & (~IgnoreCWD)
+  Default = All & (~IgnoreCWD),
+
+  /// Optimizations that have no effect when include-tree is in use, since
+  /// include-tree subsumes header search and VFS optimizations by construction
+  /// (see the \c DependencyScanningService constructor, which clears these
+  /// bits automatically for \c IncludeTreeCompilation).
+  FullIncludeTreeIrrelevant = HeaderSearch | VFS,
 };
 
 #undef DSS_LAST_BITMASK_ENUM
+
+/// Compile each translation unit and module normally, consulting the real
+/// filesystem (possibly through a VFS overlay) for header contents.
+struct RegularCompilation {};
+
+/// Compile each translation unit and module by first producing a CAS
+/// include-tree during scanning, then replaying it to drive the actual
+/// compilation. See clang/include/clang/CAS/IncludeTree.h.
+struct IncludeTreeCompilation {
+  /// The CAS configuration.
+  CASOptions CASOpts;
+  /// The CAS database to use.
+  std::shared_ptr<cas::ObjectStore> CAS;
+  /// The CAS cache to use.
+  std::shared_ptr<cas::ActionCache> Cache;
+};
+using CompilationMode =
+    std::variant<RegularCompilation, IncludeTreeCompilation>;
 
 bool shouldCacheNegativeStatsDefault();
 
@@ -78,6 +106,8 @@ struct DependencyScanningServiceOptions {
       MakeVFS; // = [] { return llvm::vfs::createPhysicalFileSystem(); }
   /// Whether to use optimized dependency directive scan or full preprocessing.
   ScanningMode Mode = ScanningMode::DependencyDirectivesScan;
+  /// How to compile the resulting modules and translation units.
+  CompilationMode Compilation = RegularCompilation{};
   /// How to optimize resulting explicit module command lines.
   ScanningOptimizations OptimizeArgs = ScanningOptimizations::Default;
   /// Whether the scanner should emit warnings.
@@ -103,6 +133,11 @@ struct DependencyScanningServiceOptions {
   /// reported via \c DependencyScanningService::addInvalidatedPath instead of
   /// the filesystem.
   bool ValidateAgainstInvalidatedPaths = false;
+  /// Whether the scanner should mimic the behavior of the compilation itself.
+  /// This enables generation of dependency files, and emission of full
+  /// diagnostics. Used by the cc1depscan ("scan and build in one process")
+  /// entry point; not exercised by clang-scan-deps.
+  bool AsCompilation = false;
   /// The path to a log file, which logs timing of actions performed by
   /// the dependency scanner.
   std::string LogPath;
@@ -112,11 +147,7 @@ struct DependencyScanningServiceOptions {
 /// is used by the individual dependency scanning workers.
 class DependencyScanningService {
 public:
-  explicit DependencyScanningService(DependencyScanningServiceOptions Opts)
-      : Opts(std::move(Opts)), Logger(this->Opts.LogPath) {
-    ModCacheEntries.ValidateAgainstInvalidatedPaths =
-        this->Opts.ValidateAgainstInvalidatedPaths;
-  }
+  explicit DependencyScanningService(DependencyScanningServiceOptions Opts);
 
   ~DependencyScanningService() {
     if (Opts.FlushModuleCache)
@@ -147,6 +178,16 @@ public:
   }
 
   AtomicLineLogger &getLogger() { return Logger; }
+
+  /// The CAS configuration for this service, or a default-constructed \c
+  /// CASOptions if this service is not performing include-tree compilation.
+  CASOptions getCASOpts() const;
+  /// The CAS this service is using for include-tree compilation, or \c
+  /// nullptr if this service is not performing include-tree compilation.
+  std::shared_ptr<cas::ObjectStore> getCAS() const;
+  /// The \c ActionCache this service is using for include-tree compilation, or
+  /// \c nullptr if this service is not performing include-tree compilation.
+  std::shared_ptr<cas::ActionCache> getActionCache() const;
 
 private:
   /// The options customizing dependency scanning behavior.

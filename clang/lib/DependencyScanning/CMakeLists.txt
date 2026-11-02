@@ -12,7 +12,9 @@ add_clang_library(clangDependencyScanning
   DependencyScanningWorker.cpp
   DependencyScanningUtils.cpp
   InProcessModuleCache.cpp
+  IncludeTreeActionController.cpp
   ModuleDepCollector.cpp
+  ScanAndUpdateArgs.cpp
 
   DEPENDS
   ClangDriverOptions
@@ -20,6 +22,7 @@ add_clang_library(clangDependencyScanning
   LINK_LIBS
   clangAST
   clangBasic
+  clangCAS
   clangFrontend
   clangLex
   clangSerialization

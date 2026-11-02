@@ -193,6 +193,10 @@ struct TranslationUnitDeps {
   /// includes both direct and transitive module dependencies.
   std::vector<std::string> VisibleModules;
 
+  /// The CAS ID of the include-tree for this translation unit, if include-tree
+  /// compilation is in use. See clang::cas::IncludeTreeRoot.
+  std::optional<std::string> IncludeTreeID;
+
   /// A list of the C++20 named modules this translation unit depends on.
   std::vector<std::string> NamedModuleDeps;
 

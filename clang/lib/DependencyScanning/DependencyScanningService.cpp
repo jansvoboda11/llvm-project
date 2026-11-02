@@ -7,7 +7,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang/DependencyScanning/DependencyScanningService.h"
-
+#include "clang/Basic/BitmaskEnum.h"
+#include "llvm/CAS/ActionCache.h"
+#include "llvm/CAS/ObjectStore.h"
 #include "llvm/Support/Chrono.h"
 #include "llvm/Support/Process.h"
 
@@ -42,3 +44,37 @@ DependencyScanningServiceOptions::DependencyScanningServiceOptions()
     : MakeVFS([] { return llvm::vfs::createPhysicalFileSystem(); }),
       BuildSessionTimestamp(
           llvm::sys::toTimeT(std::chrono::system_clock::now())) {}
+
+DependencyScanningService::DependencyScanningService(
+    DependencyScanningServiceOptions OptsArg)
+    : Opts(std::move(OptsArg)), Logger(this->Opts.LogPath) {
+  ModCacheEntries.ValidateAgainstInvalidatedPaths =
+      Opts.ValidateAgainstInvalidatedPaths;
+  // Include-tree compilation completely subsumes header search and VFS
+  // optimizations due to how it works. Disable these optimizations so we're not
+  // doing unneeded work.
+  if (std::holds_alternative<IncludeTreeCompilation>(Opts.Compilation))
+    Opts.OptimizeArgs &= ~ScanningOptimizations::FullIncludeTreeIrrelevant;
+}
+
+CASOptions DependencyScanningService::getCASOpts() const {
+  if (auto *IncludeTree =
+          std::get_if<IncludeTreeCompilation>(&Opts.Compilation))
+    return IncludeTree->CASOpts;
+  return {};
+}
+
+std::shared_ptr<cas::ObjectStore> DependencyScanningService::getCAS() const {
+  if (auto *IncludeTree =
+          std::get_if<IncludeTreeCompilation>(&Opts.Compilation))
+    return IncludeTree->CAS;
+  return nullptr;
+}
+
+std::shared_ptr<cas::ActionCache>
+DependencyScanningService::getActionCache() const {
+  if (auto *IncludeTree =
+          std::get_if<IncludeTreeCompilation>(&Opts.Compilation))
+    return IncludeTree->Cache;
+  return nullptr;
+}
