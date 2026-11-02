@@ -899,6 +899,11 @@ def warn_target_override_arm64ec : Warning<
 def err_drv_target_variant_invalid : Error<
   "unsupported '%0' value '%1'; use 'ios-macabi' instead">;
 
+def err_drv_inputs_and_cas_input : Error<
+  "passing input files is incompatible with '-fcas-include-tree' and '-fcas-input-file-cache-key'">;
+def err_drv_include_tree_miss_input_kind : Error<
+  "missing '-x' input kind when using '-fcas-include-tree'">;
+
 def err_drv_invalid_directx_shader_module : Error<
   "invalid profile : %0">;
 def err_drv_dxc_invalid_matrix_layout : Error<

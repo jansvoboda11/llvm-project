@@ -422,6 +422,9 @@ if config.enable_shared:
 if config.clang_vendor_uti:
     config.available_features.add("clang-vendor=" + config.clang_vendor_uti)
 
+if config.have_ondisk_cas:
+    config.available_features.add('ondisk_cas')
+
 if config.have_llvm_driver:
     config.available_features.add("llvm-driver")
 

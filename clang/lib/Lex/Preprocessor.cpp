@@ -120,6 +120,7 @@ Preprocessor::Preprocessor(const PreprocessorOptions &PPOpts,
   PragmasEnabled = true;
   ParsingIfOrElifDirective = false;
   PreprocessedOutput = false;
+  IsSourceNonReproducible = false;
 
   // We haven't read anything from the external source.
   ReadMacrosFromExternalSource = false;
@@ -214,7 +215,8 @@ void Preprocessor::Initialize(const TargetInfo &Target,
   BuiltinInfo->InitializeTarget(Target, AuxTarget);
   HeaderInfo.setTarget(Target);
 
-  // Populate the identifier table with info about keywords for the current language.
+  // Populate the identifier table with info about keywords for the current
+  // language.
   Identifiers.AddKeywords(LangOpts);
 
   // Initialize the __FTL_EVAL_METHOD__ macro to the TargetInfo.
@@ -378,15 +380,14 @@ Preprocessor::macros(bool IncludeExternalMacros) const {
 }
 
 size_t Preprocessor::getTotalMemory() const {
-  return BP.getTotalMemory()
-    + llvm::capacity_in_bytes(MacroExpandedTokens)
-    + Predefines.capacity() /* Predefines buffer. */
-    // FIXME: Include sizes from all submodules, and include MacroInfo sizes,
-    // and ModuleMacros.
-    + llvm::capacity_in_bytes(CurSubmoduleState->Macros)
-    + llvm::capacity_in_bytes(PragmaPushMacroInfo)
-    + llvm::capacity_in_bytes(PoisonReasons)
-    + llvm::capacity_in_bytes(CommentHandlers);
+  return BP.getTotalMemory() + llvm::capacity_in_bytes(MacroExpandedTokens) +
+         Predefines.capacity() /* Predefines buffer. */
+         // FIXME: Include sizes from all submodules, and include MacroInfo
+         // sizes, and ModuleMacros.
+         + llvm::capacity_in_bytes(CurSubmoduleState->Macros) +
+         llvm::capacity_in_bytes(PragmaPushMacroInfo) +
+         llvm::capacity_in_bytes(PoisonReasons) +
+         llvm::capacity_in_bytes(CommentHandlers);
 }
 
 /// Compares macro tokens with a specified token value sequence.
@@ -608,8 +609,8 @@ void Preprocessor::EnterMainSourceFile() {
       CurLexer->SetByteOffset(SkipMainFilePreamble.first,
                               SkipMainFilePreamble.second);
 
-    // Tell the header info that the main file was entered.  If the file is later
-    // #imported, it won't be re-entered.
+    // Tell the header info that the main file was entered.  If the file is
+    // later #imported, it won't be re-entered.
     if (OptionalFileEntryRef FE = SourceMgr.getFileEntryRefForID(MainFileID))
       markIncluded(*FE);
 
@@ -668,11 +669,16 @@ void Preprocessor::EnterMainSourceFile() {
   }
 
   // Preprocess Predefines to populate the initial preprocessor state.
-  std::unique_ptr<llvm::MemoryBuffer> SB =
-    llvm::MemoryBuffer::getMemBufferCopy(Predefines, "<built-in>");
-  assert(SB && "Cannot create predefined source buffer");
-  FileID FID = SourceMgr.createFileID(std::move(SB));
-  assert(FID.isValid() && "Could not create FileID for predefines?");
+  FileID FID;
+  if (auto *CActions = getPPCachedActions()) {
+    FID = CActions->handlePredefines(*this);
+  } else {
+    std::unique_ptr<llvm::MemoryBuffer> SB =
+        llvm::MemoryBuffer::getMemBufferCopy(Predefines, "<built-in>");
+    assert(SB && "Cannot create predefined source buffer");
+    FID = SourceMgr.createFileID(std::move(SB));
+    assert(FID.isValid() && "Could not create FileID for predefines?");
+  }
   setPredefinesFileID(FID);
 
   // Start parsing the predefines.
@@ -999,8 +1005,8 @@ void Preprocessor::Lex(Token &Result) {
   // Update StdCXXImportSeqState to track our position within a C++20 import-seq
   // if this token is being produced as a result of phase 4 of translation.
   // Update TrackGMFState to decide if we are currently in a Global Module
-  // Fragment. GMF state updates should precede StdCXXImportSeq ones, since GMF state
-  // depends on the prevailing StdCXXImportSeq state in two cases.
+  // Fragment. GMF state updates should precede StdCXXImportSeq ones, since GMF
+  // state depends on the prevailing StdCXXImportSeq state in two cases.
   if (getLangOpts().CPlusPlusModules && LexLevel == 1 &&
       !Result.getFlag(Token::IsReinjected)) {
     switch (Result.getKind()) {

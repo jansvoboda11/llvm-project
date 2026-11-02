@@ -28,6 +28,7 @@
 #include "clang/Lex/MacroInfo.h"
 #include "clang/Lex/ModuleLoader.h"
 #include "clang/Lex/ModuleMap.h"
+#include "clang/Lex/PPCachedActions.h"
 #include "clang/Lex/PPCallbacks.h"
 #include "clang/Lex/PPEmbedParameters.h"
 #include "clang/Lex/TextEncoding.h"
@@ -304,6 +305,9 @@ class Preprocessor {
 
   /// True if we are pre-expanding macro arguments.
   bool InMacroArgPreExpansion;
+
+  /// True if we encountered any of the non-deterministic macros.
+  bool IsSourceNonReproducible;
 
   /// Mapping/lookup information for all identifiers in
   /// the program, including program keywords.
@@ -887,6 +891,10 @@ private:
   /// encountered (e.g. a file is \#included, etc).
   std::unique_ptr<PPCallbacks> Callbacks;
 
+  /// Actions that can override certain preprocessor activities, like handling
+  /// of \#include directives.
+  std::unique_ptr<PPCachedActions> CachedActions;
+
   struct MacroExpandsInfo {
     Token Tok;
     MacroDefinition MD;
@@ -1327,6 +1335,8 @@ public:
   void setPragmasEnabled(bool Enabled) { PragmasEnabled = Enabled; }
   bool getPragmasEnabled() const { return PragmasEnabled; }
 
+  bool isSourceNonReproducible() const { return IsSourceNonReproducible; }
+
   void SetSuppressIncludeNotFoundError(bool Suppress) {
     SuppressIncludeNotFoundError = Suppress;
   }
@@ -1383,6 +1393,11 @@ public:
   }
   void removePPCallbacks();
   /// \}
+
+  PPCachedActions *getPPCachedActions() const { return CachedActions.get(); }
+  void setPPCachedActions(std::unique_ptr<PPCachedActions> CA) {
+    CachedActions = std::move(CA);
+  }
 
   /// Get the number of tokens processed so far.
   unsigned getTokenCount() const { return TokenCount; }
@@ -1540,7 +1555,8 @@ public:
 
   /// \}
 
-  /// Mark the given clang module as affecting the current clang module or translation unit.
+  /// Mark the given clang module as affecting the current clang module or
+  /// translation unit.
   void markClangModuleAsAffecting(Module *M) {
     assert(M->isModuleMapModule());
     if (!BuildingSubmoduleStack.empty()) {
@@ -1551,8 +1567,8 @@ public:
     }
   }
 
-  /// Get the set of top-level clang modules that affected preprocessing, but were not
-  /// imported.
+  /// Get the set of top-level clang modules that affected preprocessing, but
+  /// were not imported.
   const llvm::SmallSetVector<Module *, 2> &getAffectingClangModules() const {
     return AffectingClangModules;
   }
@@ -2574,6 +2590,17 @@ public:
     return ImportingCXXNamedModules;
   }
 
+private:
+  /// The include tree that is being built, if any.
+  /// See \c FrontendOptions::CASIncludeTreeID.
+  std::optional<std::string> CASIncludeTreeID;
+
+public:
+  std::optional<std::string> getCASIncludeTreeID() const {
+    return CASIncludeTreeID;
+  }
+  void setCASIncludeTreeID(std::string ID) { CASIncludeTreeID = std::move(ID); }
+
   /// Allocate a new MacroInfo object with the provided SourceLocation.
   MacroInfo *AllocateMacroInfo(SourceLocation L);
 
@@ -3118,7 +3145,9 @@ private:
   /// Hold the start location of the current "-Wunsafe-buffer-usage" opt-out
   /// region if PP is currently in such a region.  Hold undefined value
   /// otherwise.
-  SourceLocation CurrentSafeBufferOptOutStart; // It is used to report the start location of an never-closed region.
+  SourceLocation
+      CurrentSafeBufferOptOutStart; // It is used to report the start location
+                                    // of an never-closed region.
 
   using SafeBufferOptOutRegionsTy =
       SmallVector<std::pair<SourceLocation, SourceLocation>, 16>;
