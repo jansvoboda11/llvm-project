@@ -22,9 +22,11 @@
 #include "clang/Basic/SourceManager.h"
 #include "clang/Basic/Stack.h"
 #include "clang/Basic/TokenKinds.h"
+#include "clang/CAS/IncludeTree.h"
 #include "clang/Frontend/ASTUnit.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/FrontendPluginRegistry.h"
+#include "clang/Frontend/IncludeTreePPActions.h"
 #include "clang/Frontend/LayoutOverrideSource.h"
 #include "clang/Frontend/MultiplexConsumer.h"
 #include "clang/Frontend/SARIFDiagnosticPrinter.h"
@@ -353,9 +355,8 @@ public:
   void DeclRead(GlobalDeclID ID, const Decl *D) override {
     if (const NamedDecl *ND = dyn_cast<NamedDecl>(D))
       if (NamesToCheck.find(ND->getNameAsString()) != NamesToCheck.end()) {
-        unsigned DiagID
-          = Ctx.getDiagnostics().getCustomDiagID(DiagnosticsEngine::Error,
-                                                 "%0 was deserialized");
+        unsigned DiagID = Ctx.getDiagnostics().getCustomDiagID(
+            DiagnosticsEngine::Error, "%0 was deserialized");
         Ctx.getDiagnostics().Report(Ctx.getFullLoc(D->getLocation()), DiagID)
             << ND;
       }
@@ -476,7 +477,8 @@ FrontendAction::CreateWrappedASTConsumer(CompilerInstance &CI,
         P->ParseArgs(
             CI,
             CI.getFrontendOpts().PluginArgs[std::string(Plugin.getName())])) {
-      std::unique_ptr<ASTConsumer> PluginConsumer = P->CreateASTConsumer(CI, InFile);
+      std::unique_ptr<ASTConsumer> PluginConsumer =
+          P->CreateASTConsumer(CI, InFile);
       if (ActionType == PluginASTAction::AddBeforeMainAction) {
         Consumers.push_back(std::move(PluginConsumer));
       } else {
@@ -568,16 +570,15 @@ static SourceLocation ReadOriginalFileName(CompilerInstance &CI,
   return T.getLocation();
 }
 
-static SmallVectorImpl<char> &
-operator+=(SmallVectorImpl<char> &Includes, StringRef RHS) {
+static SmallVectorImpl<char> &operator+=(SmallVectorImpl<char> &Includes,
+                                         StringRef RHS) {
   Includes.append(RHS.begin(), RHS.end());
   return Includes;
 }
 
 static void addHeaderInclude(StringRef HeaderName,
                              SmallVectorImpl<char> &Includes,
-                             const LangOptions &LangOpts,
-                             bool IsExternC) {
+                             const LangOptions &LangOpts, bool IsExternC) {
   if (IsExternC && LangOpts.CPlusPlus)
     Includes += "extern \"C\" {\n";
   if (LangOpts.ObjC)
@@ -617,7 +618,7 @@ static std::error_code collectModuleHeaderIncludes(
   if (!Module->MissingHeaders.empty()) {
     auto &MissingHeader = Module->MissingHeaders.front();
     Diag.Report(MissingHeader.FileNameLoc, diag::err_module_header_missing)
-      << MissingHeader.IsUmbrella << MissingHeader.FileName;
+        << MissingHeader.IsUmbrella << MissingHeader.FileName;
     return std::error_code();
   }
 
@@ -772,7 +773,7 @@ static Module *prepareToBuildModule(CompilerInstance &CI,
                               /*AllowSearch=*/true);
   if (!M) {
     CI.getDiagnostics().Report(diag::err_missing_module)
-      << CI.getLangOpts().CurrentModule << ModuleMapFilename;
+        << CI.getLangOpts().CurrentModule << ModuleMapFilename;
 
     return nullptr;
   }
@@ -797,7 +798,7 @@ static Module *prepareToBuildModule(CompilerInstance &CI,
                                                /*openFile*/ true);
     if (!OriginalModuleMap) {
       CI.getDiagnostics().Report(diag::err_module_map_not_found)
-        << OriginalModuleMapName;
+          << OriginalModuleMapName;
       return nullptr;
     }
     if (*OriginalModuleMap != CI.getSourceManager().getFileEntryRefForID(
@@ -847,7 +848,7 @@ getInputBufferForModule(CompilerInstance &CI, Module *M) {
 
   if (Err) {
     CI.getDiagnostics().Report(diag::err_module_cannot_create_includes)
-      << M->getFullModuleName() << Err.message();
+        << M->getFullModuleName() << Err.message();
     return nullptr;
   }
 
@@ -895,7 +896,7 @@ bool FrontendAction::BeginSourceFile(CompilerInstance &CI,
     // The AST unit populates its own diagnostics engine rather than ours.
     auto ASTDiags = llvm::makeIntrusiveRefCnt<DiagnosticsEngine>(
         Diags->getDiagnosticIDs(), Diags->getDiagnosticOptions());
-    ASTDiags->setClient(Diags->getClient(), /*OwnsClient*/false);
+    ASTDiags->setClient(Diags->getClient(), /*OwnsClient*/ false);
 
     // FIXME: What if the input is a memory buffer?
     StringRef InputFile = Input.getFile();
@@ -1024,7 +1025,7 @@ bool FrontendAction::BeginSourceFile(CompilerInstance &CI,
   // Set up embedding for any specified files. Do this before we load any
   // source files, including the primary module map for the compilation.
   for (const auto &F : CI.getFrontendOpts().ModulesEmbedFiles) {
-    if (auto FE = CI.getFileManager().getOptionalFileRef(F, /*openFile*/true))
+    if (auto FE = CI.getFileManager().getOptionalFileRef(F, /*openFile*/ true))
       CI.getSourceManager().setFileIsTransient(*FE);
     else
       CI.getDiagnostics().Report(diag::err_modules_embed_file_not_found) << F;
@@ -1158,6 +1159,40 @@ bool FrontendAction::BeginSourceFile(CompilerInstance &CI,
     CI.getLangOpts().CurrentModule = CI.getLangOpts().ModuleName;
   }
 
+  auto reportIncludeTreeError = [&](llvm::Error &&E) -> bool {
+    std::string IncludeTreeID =
+        CI.getOrCreateObjectStore().getID(Input.getIncludeTree()).toString();
+    CI.getDiagnostics().Report(diag::err_fe_unable_to_load_include_tree)
+        << IncludeTreeID << llvm::toString(std::move(E));
+    return false;
+  };
+
+  std::optional<cas::IncludeTreeRoot> IncludeTreeRoot;
+  std::optional<cas::IncludeTree::File> IncludeTreePCH;
+  if (Input.isIncludeTree()) {
+    if (llvm::Error E = cas::IncludeTreeRoot::get(CI.getOrCreateObjectStore(),
+                                                  Input.getIncludeTree())
+                            .moveInto(IncludeTreeRoot))
+      return reportIncludeTreeError(std::move(E));
+
+    Expected<std::unique_ptr<PPCachedActions>> PPCachedAct =
+        createPPActionsFromIncludeTree(*IncludeTreeRoot);
+    if (!PPCachedAct)
+      return reportIncludeTreeError(PPCachedAct.takeError());
+    CI.getPreprocessor().setPPCachedActions(std::move(*PPCachedAct));
+    CI.getFrontendOpts().IncludeTimestamps = false;
+
+    if (llvm::Error E = IncludeTreeRoot->getPCH().moveInto(IncludeTreePCH))
+      return reportIncludeTreeError(std::move(E));
+
+    // NOTE: IncludeTreeRoot->getModuleMap() is deliberately not consulted
+    // here -- replaying module-map-driven module builds out of an
+    // include-tree is Stage 3 (depends on the IncludeTree::Module/ModuleMap
+    // CAS schema, which the core IncludeTree commit this is built on top of
+    // does not define). Only the textual (non-module) replay path is
+    // implemented here.
+  }
+
   if (!CI.InitializeSourceManager(Input))
     return false;
 
@@ -1255,7 +1290,8 @@ bool FrontendAction::BeginSourceFile(CompilerInstance &CI,
 
     // FIXME: should not overwrite ASTMutationListener when parsing model files?
     if (!isModelParsingAction())
-      CI.getASTContext().setASTMutationListener(Consumer->GetASTMutationListener());
+      CI.getASTContext().setASTMutationListener(
+          Consumer->GetASTMutationListener());
 
     if (!CI.getPreprocessorOpts().ChainedIncludes.empty()) {
       // Convert headers to PCH and chain them.
@@ -1267,7 +1303,8 @@ bool FrontendAction::BeginSourceFile(CompilerInstance &CI,
       CI.setASTReader(FinalReader);
       CI.getASTContext().setExternalSource(source);
     } else if (CI.getLangOpts().Modules ||
-               !CI.getPreprocessorOpts().ImplicitPCHInclude.empty()) {
+               !CI.getPreprocessorOpts().ImplicitPCHInclude.empty() ||
+               IncludeTreePCH) {
       // Use PCM or PCH.
       assert(hasPCHSupport() && "This action does not have PCH support!");
       ASTDeserializationListener *DeserialListener =
@@ -1285,12 +1322,27 @@ bool FrontendAction::BeginSourceFile(CompilerInstance &CI,
             DeserialListener, DeleteDeserialListener);
         DeleteDeserialListener = true;
       }
-      if (!CI.getPreprocessorOpts().ImplicitPCHInclude.empty()) {
+      if (!CI.getPreprocessorOpts().ImplicitPCHInclude.empty() ||
+          IncludeTreePCH) {
+        StringRef PCHPath;
+        DisableValidationForModuleKind DisableValidation;
+        std::unique_ptr<llvm::MemoryBuffer> PCHBuffer;
+        if (IncludeTreePCH) {
+          // No need to do any validation.
+          DisableValidation = DisableValidationForModuleKind::All;
+          if (llvm::Error E =
+                  IncludeTreePCH->getMemoryBuffer().moveInto(PCHBuffer))
+            return reportIncludeTreeError(std::move(E));
+          PCHPath = PCHBuffer->getBufferIdentifier();
+        } else {
+          PCHPath = CI.getPreprocessorOpts().ImplicitPCHInclude;
+          DisableValidation =
+              CI.getPreprocessorOpts().DisablePCHOrModuleValidation;
+        }
         CI.createPCHExternalASTSource(
-            CI.getPreprocessorOpts().ImplicitPCHInclude,
-            CI.getPreprocessorOpts().DisablePCHOrModuleValidation,
+            PCHPath, DisableValidation,
             CI.getPreprocessorOpts().AllowPCHWithCompilerErrors,
-            DeserialListener, DeleteDeserialListener);
+            DeserialListener, DeleteDeserialListener, std::move(PCHBuffer));
         if (!CI.getASTContext().getExternalSource())
           return false;
       }
@@ -1304,6 +1356,10 @@ bool FrontendAction::BeginSourceFile(CompilerInstance &CI,
                                                       DeleteDeserialListener);
       }
     }
+
+    if (!CI.getFrontendOpts().CASIncludeTreeID.empty())
+      CI.getPreprocessor().setCASIncludeTreeID(
+          CI.getFrontendOpts().CASIncludeTreeID);
 
     CI.setASTConsumer(std::move(Consumer));
     if (!CI.hasASTConsumer())
@@ -1426,7 +1482,8 @@ void FrontendAction::EndSourceFile() {
   }
 
   if (CI.getFrontendOpts().ShowStats) {
-    llvm::errs() << "\nSTATISTICS FOR '" << getCurrentFileOrBufferName() << "':\n";
+    llvm::errs() << "\nSTATISTICS FOR '" << getCurrentFileOrBufferName()
+                 << "':\n";
     if (CI.hasPreprocessor()) {
       CI.getPreprocessor().PrintStats();
       CI.getPreprocessor().getIdentifierTable().PrintStats();
@@ -1498,7 +1555,7 @@ void ASTFrontendAction::ExecuteAction() {
            CI.getFrontendOpts().SkipFunctionBodies);
 }
 
-void PluginASTAction::anchor() { }
+void PluginASTAction::anchor() {}
 
 std::unique_ptr<ASTConsumer>
 PreprocessorFrontendAction::CreateASTConsumer(CompilerInstance &CI,
@@ -1525,9 +1582,7 @@ bool WrapperFrontendAction::BeginSourceFileAction(CompilerInstance &CI) {
   setCurrentInput(WrappedAction->getCurrentInput());
   return Ret;
 }
-void WrapperFrontendAction::ExecuteAction() {
-  WrappedAction->ExecuteAction();
-}
+void WrapperFrontendAction::ExecuteAction() { WrappedAction->ExecuteAction(); }
 void WrapperFrontendAction::EndSourceFile() { WrappedAction->EndSourceFile(); }
 void WrapperFrontendAction::EndSourceFileAction() {
   WrappedAction->EndSourceFileAction();
@@ -1560,4 +1615,4 @@ bool WrapperFrontendAction::hasCodeCompletionSupport() const {
 
 WrapperFrontendAction::WrapperFrontendAction(
     std::unique_ptr<FrontendAction> WrappedAction)
-  : WrappedAction(std::move(WrappedAction)) {}
+    : WrappedAction(std::move(WrappedAction)) {}
