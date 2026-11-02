@@ -248,6 +248,7 @@ public:
     Class GetClass() const { return static_cast<Class>(DiagClass); }
     std::string_view GetDescription() const { return Description; }
     bool ShouldShowInSystemHeader() const { return ShowInSystemHeader; }
+    bool ShouldShowInSystemMacro() const { return ShowInSystemMacro; }
 
     friend bool operator==(const CustomDiagDesc &lhs,
                            const CustomDiagDesc &rhs) {
@@ -328,6 +329,13 @@ public:
       llvm_unreachable("Fully covered switch above!");
     }());
   }
+
+  /// \returns the maximum custom diagnostic ID that has been registered via
+  /// \c getCustomDiagID so far, if any have been registered.
+  std::optional<unsigned> getMaxCustomDiagID() const;
+  /// \returns the \c CustomDiagDesc that was registered for \p DiagID via
+  /// \c getCustomDiagID.
+  const CustomDiagDesc &getCustomDiagDesc(unsigned DiagID) const;
 
   //===--------------------------------------------------------------------===//
   // Diagnostic classification and reporting interfaces.
