@@ -404,6 +404,20 @@ public:
   LLVM_PREFERRED_TYPE(bool)
   unsigned ForIncludeTreeScan : 1;
 
+  /// Avoid checking if the compile job is already cached, force compilation
+  /// and caching of compilation outputs. This is used for testing purposes.
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned DisableCachedCompileJobReplay : 1;
+
+  /// When using CacheCompileJob, write a CASID for the output file.
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned WriteOutputAsCASID : 1;
+
+  /// When using CacheCompileJob, write the output file's hash (as determined
+  /// by the CAS hashing schema) as a file extended attribute (xattr).
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned WriteOutputHashXAttr : 1;
+
   /// When using -emit-module, treat the modulemap as a system module.
   LLVM_PREFERRED_TYPE(bool)
   unsigned IsSystemModule : 1;
@@ -495,6 +509,9 @@ public:
   /// for include-tree replay), expressed as (old, new) pairs. See \c
   /// clang::dependencies::DepscanPrefixMapping.
   std::vector<std::pair<std::string, std::string>> PathPrefixMappings;
+
+  /// Socket path for remote caching service.
+  std::string CompilationCachingServicePath;
 
   /// When the input is a module map, the original module map file from which
   /// that map was inferred, if any (for umbrella modules).
@@ -619,8 +636,10 @@ public:
         BuildingImplicitModule(false), BuildingImplicitModuleUsesLock(true),
         ModulesEmbedAllFiles(false), IncludeTimestamps(true),
         UseTemporary(true), CacheCompileJob(false), ForIncludeTreeScan(false),
-        AllowPCMWithCompilerErrors(false), ModulesShareFileManager(true),
-        EmitSymbolGraph(false), EmitExtensionSymbolGraphs(false),
+        DisableCachedCompileJobReplay(false), WriteOutputAsCASID(false),
+        WriteOutputHashXAttr(false), AllowPCMWithCompilerErrors(false),
+        ModulesShareFileManager(true), EmitSymbolGraph(false),
+        EmitExtensionSymbolGraphs(false),
         EmitSymbolGraphSymbolLabelsForTesting(false),
         EmitPrettySymbolGraphs(false), GenReducedBMI(false),
         UseClangIRPipeline(false), ClangIRDisablePasses(false),
