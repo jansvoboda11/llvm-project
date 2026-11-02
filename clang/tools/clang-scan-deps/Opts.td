@@ -62,4 +62,11 @@ def verbatim_args : F<"verbatim-args", "Pass commands to the scanner verbatim wi
 
 defm log_path : Eq<"log-path", "Write dependency scanning log to file">;
 
+defm cas_path : Eq<"cas-path", "Path for on-disk CAS.">;
+
+defm fcas_plugin_path : Eq<"fcas-plugin-path", "Path to a shared library implementing the LLVM CAS plugin API">;
+defm fcas_plugin_option : Eq<"fcas-plugin-option", "Option to pass to the CAS plugin">;
+
+def in_memory_cas : F<"in-memory-cas", "Use an in-memory CAS instead of on-disk.">;
+
 def DASH_DASH : Option<["--"], "", KIND_REMAINING_ARGS>;
