@@ -21,6 +21,7 @@
 #include "clang/Basic/Stack.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Basic/Version.h"
+#include "clang/CAS/IncludeTree.h"
 #include "clang/Config/config.h"
 #include "clang/Frontend/ChainedDiagnosticConsumer.h"
 #include "clang/Frontend/FrontendAction.h"
@@ -914,6 +915,67 @@ llvm::cas::ActionCache &CompilerInstance::getOrCreateActionCache() {
   if (!ActionCache)
     getOrCreateCASDatabases();
   return *ActionCache;
+}
+
+void CompilerInstance::initializeDelayedInputFileFromCAS() {
+  auto &Opts = Invocation->getFrontendOpts();
+  // Return if no need to initialize or already initialized.
+  //
+  // NOTE: CASInputFileCASID (replaying the main output of a cached
+  // compilation as the input to a later one) is Tier 2b (compile-job caching
+  // proper, not yet implemented here) and deliberately not handled below even
+  // though the FrontendOptions field already exists -- it is simply never set
+  // without that later stage's -fcas-input-file-casid plumbing.
+  if ((Opts.CASIncludeTreeID.empty() && Opts.CASInputFileCASID.empty()) ||
+      !Opts.Inputs.empty())
+    return;
+
+  assert(hasDiagnostics() && "need diagnostics engine for CAS loading");
+
+  // If there is include tree, initialize the inputs from CAS.
+  auto reportError = [&](llvm::Error &&E) {
+    Diagnostics->Report(diag::err_fe_unable_to_load_include_tree)
+        << Opts.CASIncludeTreeID << llvm::toString(std::move(E));
+  };
+  auto &CAS = getOrCreateObjectStore();
+  if (!Opts.CASIncludeTreeID.empty()) {
+    auto ID = CAS.parseID(Opts.CASIncludeTreeID);
+    if (!ID)
+      return reportError(ID.takeError());
+    auto Object = CAS.getReference(*ID);
+    if (!Object)
+      return reportError(llvm::cas::ObjectStore::createUnknownObjectError(*ID));
+    auto Root = cas::IncludeTreeRoot::get(CAS, *Object);
+    if (!Root)
+      return reportError(Root.takeError());
+    auto MainTree = Root->getMainFileTree();
+    if (!MainTree)
+      return reportError(MainTree.takeError());
+    auto BaseFile = MainTree->getBaseFile();
+    if (!BaseFile)
+      return reportError(BaseFile.takeError());
+    auto FilenameBlob = BaseFile->getFilename();
+    if (!FilenameBlob)
+      return reportError(FilenameBlob.takeError());
+
+    auto InputFilename = FilenameBlob->getData();
+
+    if (InputFilename != Module::getModuleInputBufferName()) {
+      Opts.Inputs.emplace_back(Root->getRef(), InputFilename, Opts.DashX,
+                               /*isSystem=*/false);
+    } else {
+      assert(Opts.ProgramAction == frontend::GenerateModule);
+
+      auto Kind = Opts.DashX.withFormat(InputKind::Source);
+      auto Contents = BaseFile->getContents();
+      if (!Contents)
+        return reportError(Contents.takeError());
+      auto Buffer = llvm::MemoryBufferRef(Contents->getData(), InputFilename);
+      Opts.Inputs.emplace_back(Root->getRef(), Buffer, Kind,
+                               (bool)Opts.IsSystemModule);
+    }
+    return;
+  }
 }
 
 std::unique_ptr<raw_pwrite_stream> CompilerInstance::createOutputFile(

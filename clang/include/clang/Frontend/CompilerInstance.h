@@ -1067,6 +1067,12 @@ public:
     CAS.reset();
     ActionCache.reset();
   }
+
+  /// If the invocation's \c FrontendOptions specify a CAS include-tree ID or
+  /// CAS input (and no inputs are already set), resolve them against the CAS
+  /// and populate \c FrontendOptions::Inputs. No-op otherwise, or if \c Inputs
+  /// is already non-empty.
+  void initializeDelayedInputFileFromCAS();
 };
 
 } // end namespace clang

@@ -11,5 +11,7 @@ let Component = "CAS" in {
 def err_cas_cannot_be_initialized : Error<
   "CAS cannot be initialized from the specified '-fcas-*' options: %0">,
   DefaultFatal;
+def err_cas_depscan_failed: Error<
+  "CAS-based dependency scan failed: %0">, DefaultFatal;
 
 } // let Component = "CAS" in

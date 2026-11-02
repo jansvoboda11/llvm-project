@@ -142,6 +142,8 @@ def warn_fe_unable_to_open_stats_file : Warning<
     InGroup<DiagGroup<"unable-to-open-stats-file">>;
 def err_fe_no_pch_in_dir : Error<
     "no suitable precompiled header file found in directory '%0'">;
+def err_fe_unable_to_load_include_tree : Error<
+    "unable to load the CAS include-tree '%0': '%1'">;
 def err_fe_action_not_available : Error<
     "action %0 not compiled in">;
 def err_fe_cir_not_built : Error<"clang IR support not available, rebuild "
