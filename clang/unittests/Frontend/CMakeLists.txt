@@ -2,6 +2,7 @@ add_clang_unittest(FrontendTests
   ASTUnitTest.cpp
   CompilerInvocationTest.cpp
   CompilerInstanceTest.cpp
+  CompilerInstanceCASTest.cpp
   DiagnosticCASTest.cpp
   FixedPointString.cpp
   FrontendActionTest.cpp
@@ -17,6 +18,7 @@ add_clang_unittest(FrontendTests
   CLANG_LIBS
   clangAST
   clangBasic
+  clangCAS
   clangFrontend
   clangLex
   clangSema
@@ -25,6 +27,7 @@ add_clang_unittest(FrontendTests
   clangSerialization
   clangTooling
   LLVM_COMPONENTS
+  CAS
   Core
   Support
   TargetParser
