@@ -26,6 +26,7 @@
 
 namespace clang {
 
+class CompilerInvocation;
 class DependencyOutputOptions;
 
 namespace dependencies {
@@ -64,6 +65,21 @@ public:
       DependencyConsumer &DepConsumer, DependencyActionController &Controller,
       DiagnosticConsumer &DiagConsumer,
       IntrusiveRefCntPtr<llvm::vfs::FileSystem> OverlayFS = nullptr);
+
+  /// Like \c computeDependencies, but starts from an already-built \p
+  /// Invocation rather than parsing a command line. Used by the cc1depscan
+  /// (inline scan-then-replay) path, where the invocation has already been
+  /// parsed once by the driver/cc1depscan_main.
+  ///
+  /// If \p DiagGenerationAsCompilation is true it will generate error
+  /// diagnostics same way as the normal compilation, with "N errors generated"
+  /// message and the serialized diagnostics file emitted if the
+  /// \p DiagOpts.DiagnosticSerializationFile setting is set for the invocation.
+  void computeDependenciesFromCompilerInvocation(
+      std::shared_ptr<CompilerInvocation> Invocation,
+      StringRef WorkingDirectory, DependencyConsumer &Consumer,
+      DependencyActionController &Controller, DiagnosticConsumer &DiagsConsumer,
+      raw_ostream *VerboseOS);
 
   /// By-name scanning over a single cc1 command line. Builds a scanning session
   /// local to this call, then pulls module names from \p getNextName until it

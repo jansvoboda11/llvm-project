@@ -87,6 +87,19 @@ public:
                  dependencies::LookupModuleOutputCallback LookupModuleOutput,
                  DiagnosticConsumer &DiagConsumer);
 
+  /// Like \c getIncludeTree, but starts from an already-built \p Invocation
+  /// rather than parsing a command line. Used by the cc1depscan (inline
+  /// scan-then-replay) path.
+  ///
+  /// If \p DiagGenerationAsCompilation is true it will generate error
+  /// diagnostics same way as the normal compilation, with "N errors generated"
+  /// message and the serialized diagnostics file emitted if the
+  /// \p DiagOpts.DiagnosticSerializationFile setting is set for the invocation.
+  Expected<cas::IncludeTreeRoot> getIncludeTreeFromCompilerInvocation(
+      std::shared_ptr<CompilerInvocation> Invocation, StringRef CWD,
+      clang::dependencies::LookupModuleOutputCallback LookupModuleOutput,
+      DiagnosticConsumer &DiagsConsumer, raw_ostream *VerboseOS);
+
   /// Given a Clang driver command-line for a translation unit, gather the
   /// modular dependencies and return the information needed for explicit build.
   ///
@@ -170,6 +183,20 @@ bool computeDependencies(
     DiagnosticConsumer &DiagConsumer,
     IntrusiveRefCntPtr<llvm::vfs::FileSystem> OverlayFS = nullptr);
 } // end namespace tooling
+
+/// Scan \p Invocation for dependencies, produce an include-tree for it, and
+/// configure \p Invocation in place to be replayed against that include-tree
+/// (via \c dependencies::configureInvocationForCaching). Used by the
+/// cc1depscan (`-fdepscan=inline`) path to turn a normal `-cc1` invocation
+/// into one that can be cached and replayed.
+///
+/// \returns the include-tree's root CASID, or an \c Error if scanning failed
+/// (already reported to \p DiagsConsumer).
+Expected<llvm::cas::CASID> scanAndUpdateCC1InlineWithTool(
+    tooling::DependencyScanningTool &Tool, DiagnosticConsumer &DiagsConsumer,
+    raw_ostream *VerboseOS, CompilerInvocation &Invocation,
+    StringRef WorkingDirectory);
+
 } // end namespace clang
 
 #endif // LLVM_CLANG_TOOLING_DEPENDENCYSCANNINGTOOL_H

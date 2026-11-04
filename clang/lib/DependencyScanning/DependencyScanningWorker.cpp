@@ -732,6 +732,9 @@ class CompilerInstanceWithContext {
   // Context - used by AsyncScan's prescan pass
   IntrusiveRefCntPtr<llvm::vfs::FileSystem> ScanFS;
 
+  // Context - verbose output stream, used by the cc1depscan path.
+  raw_ostream *VerboseOS = nullptr;
+
   // Compiler Instance
   std::unique_ptr<CompilerInstance> CIPtr;
 
@@ -779,6 +782,9 @@ class CompilerInstanceWithContext {
                                      Controller),
         Worker.PCHContainerOps, std::move(ModCache));
     auto &CI = *CIPtr;
+
+    if (VerboseOS)
+      CIPtr->setVerboseOutputStream(*VerboseOS);
 
     initializeScanCompilerInstance(CI, ScanFS, DiagConsumer, Worker.Service,
                                    Worker.DepFS);
@@ -840,6 +846,24 @@ public:
       DependencyActionController &Controller) {
     CompilerInstanceWithContext CIWC(Worker, CWD, CC1CommandLine);
     if (!CIWC.initialize(Controller, DiagEngine, std::move(OverlayFS)))
+      return std::nullopt;
+    return std::move(CIWC);
+  }
+
+  /// Initialize from an already-built CompilerInvocation (the cc1depscan /
+  /// include-tree path). Seeds OriginalInvocation by copy and goes straight to
+  /// the invocation -> CompilerInstance back half.
+  static std::optional<CompilerInstanceWithContext>
+  initializeFromInvocation(DependencyScanningWorker &Worker, StringRef CWD,
+                           std::shared_ptr<CompilerInvocation> Invocation,
+                           DiagnosticConsumer &DiagConsumer,
+                           raw_ostream *VerboseOS,
+                           DependencyActionController &Controller) {
+    CompilerInstanceWithContext CIWC(Worker, CWD, {"<clang>"});
+    CIWC.VerboseOS = VerboseOS;
+    CIWC.ScanFS = Worker.makeEffectiveVFS(CWD, /*OverlayFS=*/nullptr);
+    CIWC.OriginalInvocation = std::make_unique<CompilerInvocation>(*Invocation);
+    if (!CIWC.initializeScanInstance(Controller, &DiagConsumer))
       return std::nullopt;
     return std::move(CIWC);
   }
@@ -1058,6 +1082,40 @@ DependencyScanningWorker::makeEffectiveVFS(
   }
   FS->setCurrentWorkingDirectory(WorkingDirectory);
   return FS;
+}
+
+void DependencyScanningWorker::computeDependenciesFromCompilerInvocation(
+    std::shared_ptr<CompilerInvocation> Invocation, StringRef WorkingDirectory,
+    DependencyConsumer &DepsConsumer, DependencyActionController &Controller,
+    DiagnosticConsumer &DiagsConsumer, raw_ostream *VerboseOS) {
+  DepFS->setCurrentWorkingDirectory(WorkingDirectory);
+
+  // Adjust the invocation.
+  auto &Frontend = Invocation->getFrontendOpts();
+  Frontend.OutputFile = "/dev/null";
+  Frontend.DisableFree = false;
+
+  // Make the output file path absolute relative to WorkingDirectory.
+  std::string &DepFile = Invocation->getDependencyOutputOpts().OutputFile;
+  if (!DepFile.empty() && !llvm::sys::path::is_absolute(DepFile)) {
+    // FIXME: On Windows, WorkingDirectory is insufficient for making an
+    // absolute path if OutputFile has a root name.
+    llvm::SmallString<128> Path = StringRef(DepFile);
+    llvm::sys::path::make_absolute(WorkingDirectory, Path);
+    DepFile = Path.str().str();
+  }
+
+  auto MaybeCIWC = CompilerInstanceWithContext::initializeFromInvocation(
+      *this, WorkingDirectory, std::move(Invocation), DiagsConsumer, VerboseOS,
+      Controller);
+
+  if (!MaybeCIWC)
+    return;
+
+  // Ignore result; we're just collecting dependencies.
+  //
+  // FIXME: will clients other than -cc1scand care?
+  (void)MaybeCIWC->scanTranslationUnit(DepsConsumer, Controller);
 }
 
 bool DependencyScanningWorker::computeDependencies(
