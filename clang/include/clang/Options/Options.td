@@ -9330,6 +9330,20 @@ def : Flag<["-"], "fno-cuda-approx-transcendentals">, Alias<fno_gpu_approx_trans
 // CAS Options
 //===----------------------------------------------------------------------===//
 
+// Only the -cc1depscan-consumed value of -fdepscan= is defined here
+// ('auto'/'inline'/'daemon', though '-cc1depscan' itself rejects 'daemon'
+// with a clear diagnostic in this build -- see cc1depscan_main.cpp); the
+// driver-level auto-injection of a depscan compilation phase is Stage 4
+// (scan-daemon convenience mode) and is not wired up yet.
+def fdepscan_EQ : Joined<["-"], "fdepscan=">,
+    Group<f_Group>,
+    Visibility<[ClangOption, CLOption]>,
+    HelpText<"Scan for dependencies ahead of compiling, generating a"
+             " pruned CAS tree to send to -fcas-fs. Values are"
+             " 'auto' or 'inline' (default off; 'daemon' is parsed but"
+             " rejected -- scan-daemon mode is not supported in this"
+             " build).">;
+
 // -cc1 options. These should be available in the driver too, but the driver
 // doesn't currently support most of them.
 let Visibility = [CC1Option] in {
@@ -9399,6 +9413,20 @@ defm write_output_hash_xattr : BoolFOption<"write-output-hash-xattr",
     NegFlag<SetFalse>>;
 
 } // let Visibility = [CC1Option]
+
+// -cc1depscan options.
+//
+// FIXME: Add to their own group; add NoDriverOption and DepscanOption flags.
+// Scoped-down vs. swift-llvm: only the inline-scan path's options are ported
+// here. The daemon-sharing flags (-fdepscan-daemon=, -fdepscan-share*,
+// -fdepscan-prefix-map*) are scan-daemon convenience-mode material (Stage 4
+// in the upstreaming plan) and are deliberately not included.
+def cc1_args : Option<["-"], "cc1-args", KIND_REMAINING_ARGS>,
+    Visibility<[ClangOption, CLOption]>,
+    HelpText<"pass cc1 options to depscan afterwards">;
+def dump_depscan_tree_EQ : Option<["-"], "dump-depscan-tree=", KIND_JOINED>,
+    Visibility<[ClangOption, CLOption]>,
+    HelpText<"emit the CAS identifier for the tree instead of the full -cc1">;
 
 //===----------------------------------------------------------------------===//
 // Frontend Options - cc1 + fc1
