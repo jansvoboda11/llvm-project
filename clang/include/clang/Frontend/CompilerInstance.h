@@ -24,6 +24,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/IntrusiveRefCntPtr.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/CAS/CASID.h"
 #include "llvm/Support/BuryPointer.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/LibraryOptionsContext.h"
@@ -106,6 +107,10 @@ class CompilerInstance : public ModuleLoader {
 
   /// The ActionCache, if any.
   std::shared_ptr<llvm::cas::ActionCache> ActionCache;
+
+  /// The cache key for this compilation, set by \c CompileJobCache when the
+  /// compile job cache is enabled.
+  std::optional<cas::CASID> CompileJobCacheKey;
 
   /// The file manager.
   IntrusiveRefCntPtr<FileManager> FileMgr;
@@ -378,6 +383,22 @@ public:
 
   CASOptions &getCASOpts() { return Invocation->getCASOpts(); }
   const CASOptions &getCASOpts() const { return Invocation->getCASOpts(); }
+
+  /// \returns the cache key set by \c CompileJobCache for this compilation,
+  /// if the compile job cache is enabled.
+  std::optional<cas::CASID> getCompileJobCacheKey() const {
+    return CompileJobCacheKey;
+  }
+  void setCompileJobCacheKey(cas::CASID Key) {
+    assert(!CompileJobCacheKey || CompileJobCacheKey == Key);
+    CompileJobCacheKey = std::move(Key);
+  }
+
+  /// \returns true if the current compilation observed an input that cannot
+  /// be reproduced deterministically from the (canonicalized) invocation
+  /// alone, and so should not be cached. Delegates to \c
+  /// Preprocessor::isSourceNonReproducible().
+  bool isSourceNonReproducible() const;
 
   /// @}
   /// @name Diagnostics Engine
