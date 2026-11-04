@@ -43,6 +43,7 @@ add_clang_tool(clang
   driver.cpp
   cc1_main.cpp
   cc1as_main.cpp
+  cc1depscan_main.cpp
   cc1gen_reproducer_main.cpp
 
   DEPENDS
@@ -60,11 +61,13 @@ clang_target_link_libraries(clang
   PRIVATE
   clangBasic
   clangCodeGen
+  clangDependencyScanning
   clangDriver
   clangFrontend
   clangFrontendTool
   clangOptions
   clangSerialization
+  clangTooling
   )
 
 if(WIN32 AND NOT CYGWIN)
