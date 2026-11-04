@@ -33,6 +33,8 @@ def warn_clang_cache_disabled_caching: Warning<
   InGroup<DiagGroup<"clang-cache">>;
 def err_caching_backend_fail: Error<
   "caching backend error: %0">, DefaultFatal;
+def err_caching_unsupported_option : Error<
+  "option '%0' is not supported in this build: %1">;
 
 def remark_compile_job_cache_hit : Remark<
   "compile job cache hit for '%0' => '%1'">, InGroup<CompileJobCacheHit>;

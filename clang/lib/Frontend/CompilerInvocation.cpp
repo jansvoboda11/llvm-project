@@ -750,6 +750,32 @@ static bool FixupInvocation(CompilerInvocation &Invocation,
           << A->getSpelling() << T.getTriple();
   }
 
+  // Compile-job caching option validation.
+  //
+  // -verify cannot work with caching: cached diagnostics are replayed through
+  // a different SourceManager than the one VerifyDiagnosticConsumer matches
+  // its directives against, and on a cache hit the frontend action is not run
+  // at all. See CompileJobCache::initialize(), which rejects the combination
+  // again for invocations built programmatically rather than parsed.
+  if (FrontendOpts.CacheCompileJob &&
+      Invocation.getDiagnosticOpts().VerifyDiagnostics)
+    Diags.Report(diag::err_drv_argument_not_allowed_with)
+        << "-verify" << "-fcache-compile-job";
+
+  // These three options are accepted by the parser but not implemented in
+  // this build. Reject them here rather than only on the caching path, so
+  // that they are not silent no-ops when -fcache-compile-job is absent.
+  if (FrontendOpts.WriteOutputAsCASID || FrontendOpts.WriteOutputHashXAttr)
+    Diags.Report(diag::err_caching_unsupported_option)
+        << (FrontendOpts.WriteOutputAsCASID ? "-fcasid-output"
+                                            : "-fwrite-output-hash-xattr")
+        << "requires llvm/CASObjectFormats, which has not been upstreamed";
+  if (!FrontendOpts.CompilationCachingServicePath.empty())
+    Diags.Report(diag::err_caching_unsupported_option)
+        << "-fcompilation-caching-service-path"
+        << "requires the remote caching service client, which has not been "
+           "upstreamed";
+
   return Diags.getNumErrors() == NumErrorsBefore;
 }
 

@@ -9360,6 +9360,44 @@ def fcas_include_tree : Separate<["-"], "fcas-include-tree">,
     HelpText<"Configure the frontend to use a CAS include tree.">,
     MarshallingInfoString<FrontendOpts<"CASIncludeTreeID">>;
 
+// FIXME: Add to driver under -fexperimental-cache=compile-job.
+defm cache_compile_job : BoolFOption<"cache-compile-job",
+    FrontendOpts<"CacheCompileJob">, DefaultFalse,
+    PosFlag<SetTrue, [], [ClangOption], "Try to cache full compilation job (-cc1). Ignored"
+                         " (for now) without -fcas-fs.">,
+    NegFlag<SetFalse>>;
+
+defm cache_disable_replay : BoolFOption<"cache-disable-replay",
+    FrontendOpts<"DisableCachedCompileJobReplay">, DefaultFalse,
+    PosFlag<SetTrue, [], [ClangOption], "Disable replaying a cached compile job">,
+    NegFlag<SetFalse>>;
+
+def fcompilation_caching_service_path : Separate<["-"], "fcompilation-caching-service-path">,
+    Group<f_Group>, MetaVarName<"<pathname>">,
+    HelpText<"Specify the socket path for connecting to a remote caching service."
+             " Not supported in this build (requires the out-of-tree remote"
+             " caching service client, which has not been upstreamed).">,
+    MarshallingInfoString<FrontendOpts<"CompilationCachingServicePath">>;
+
+// Note: both of these are accepted but rejected with a clear diagnostic by
+// CompileJobCache rather than implemented. Serializing a CASID buffer /
+// writing a CAS-hash extended attribute requires llvm/CASObjectFormats
+// (VBR8 encoding shared with the CAS object-file format) and a
+// llvm::file_magic::cas_id registration in llvm/BinaryFormat/Magic.{h,cpp},
+// neither of which exist in-tree yet and aren't part of this upstreaming
+// stage's scope. Tracked for a follow-up once that infrastructure lands.
+defm casid_output : BoolFOption<"casid-output",
+    FrontendOpts<"WriteOutputAsCASID">, DefaultFalse,
+    PosFlag<SetTrue, [], [ClangOption], "When using -fcache-compile-job,"
+                         " write a CASID for the output file.">,
+    NegFlag<SetFalse>>;
+
+defm write_output_hash_xattr : BoolFOption<"write-output-hash-xattr",
+    FrontendOpts<"WriteOutputHashXAttr">, DefaultFalse,
+    PosFlag<SetTrue, [], [], "When caching, write the output file's "
+    "hash (as determined by the CAS hashing schema) as a file extended attribute.">,
+    NegFlag<SetFalse>>;
+
 } // let Visibility = [CC1Option]
 
 //===----------------------------------------------------------------------===//
