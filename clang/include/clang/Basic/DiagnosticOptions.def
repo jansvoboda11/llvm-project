@@ -101,6 +101,14 @@ VALUE_DIAGOPT(MessageLength, 32, 0)
 
 DIAGOPT(ShowSafeBufferUsageSuggestions, 1, 0)
 
+/// When rendering a diagnostic's source location fails to canonicalize the
+/// path (e.g. because the active \c FileManager is backed by an
+/// IncludeTreeFileSystem rather than the real filesystem, as happens during
+/// compile-job-cache replay), fall back to resolving it against the real
+/// on-disk filesystem instead of leaving it unresolved. The text diagnostic
+/// output in that case is not itself captured/cached, so this is safe.
+DIAGOPT(FallbackRealFileSystemAbsolutePaths, 1, 0)
+
 #undef DIAGOPT
 #undef ENUM_DIAGOPT
 #undef VALUE_DIAGOPT

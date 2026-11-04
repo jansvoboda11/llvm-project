@@ -16,8 +16,10 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/ConvertUTF.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/IOSandbox.h"
 #include "llvm/Support/Locale.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/VirtualFileSystem.h"
 #include <algorithm>
 #include <optional>
 
@@ -815,9 +817,9 @@ void TextDiagnostic::printDiagnosticMessage(raw_ostream &OS,
 }
 
 void TextDiagnostic::emitFilename(StringRef Filename, const SourceManager &SM) {
-#ifdef _WIN32
+  // Storage that `Filename` may be pointed at below; it has to outlive the
+  // `OS << Filename` at the end of the function.
   SmallString<4096> TmpFilename;
-#endif
   if (DiagOpts.AbsolutePath) {
     auto File = SM.getFileManager().getOptionalFileRef(Filename);
     if (File) {
@@ -844,6 +846,19 @@ void TextDiagnostic::emitFilename(StringRef Filename, const SourceManager &SM) {
 #else
       Filename = SM.getFileManager().getCanonicalName(*File);
 #endif
+    }
+
+    if (DiagOpts.FallbackRealFileSystemAbsolutePaths && !Filename.empty() &&
+        !llvm::sys::path::is_absolute(Filename)) {
+      // The above may fail to canonicalize because the active filesystem
+      // isn't backed by the real filesystem (e.g. an IncludeTreeFileSystem
+      // during compile-job cache replay). In that case, fall back to
+      // resolving against the real on-disk filesystem: the text diagnostic
+      // output itself is not captured/cached, so this is safe.
+      auto BypassSandbox = llvm::sys::sandbox::scopedDisable();
+      auto FS = llvm::vfs::getRealFileSystem();
+      if (FS->getRealPath(Filename, TmpFilename) == std::error_code())
+        Filename = TmpFilename;
     }
   }
 
