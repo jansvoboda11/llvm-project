@@ -63,7 +63,7 @@ IdentifierIterator *IdentifierInfoLookup::getIdentifiers() {
 }
 
 IdentifierTable::IdentifierTable(IdentifierInfoLookup *ExternalLookup)
-    : HashTable(8192), // Start with space for 8K identifiers.
+    : HashTable(2048), // Start with space for 2K identifiers.
       ExternalLookup(ExternalLookup) {}
 
 IdentifierTable::IdentifierTable(const LangOptions &LangOpts,
