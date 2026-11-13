@@ -15,8 +15,14 @@
 #include "clang/Basic/IdentifierTable.h"
 #include "clang/Basic/LangOptions.h"
 #include "clang/Basic/TargetInfo.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/MathExtras.h"
+#include "llvm/Support/xxhash.h"
+#include <memory>
+#include <mutex>
+#include <vector>
 using namespace clang;
 
 const char *HeaderDesc::getName() const {
@@ -134,6 +140,8 @@ void Builtin::Context::InitializeTarget(const TargetInfo &Target,
     for (const auto &Shard : AuxTargetShards)
       NumAuxTargetBuiltins += Shard.Infos.size();
   }
+  if (Names)
+    updateNameIndex();
 }
 
 bool Builtin::Context::isBuiltinFunc(llvm::StringRef FuncName) {
@@ -309,52 +317,156 @@ bool Builtin::Context::shouldGenerateFPMathIntrinsic(
   return GenerateIntrinsics;
 }
 
-/// initializeBuiltins - Mark the identifiers for all the builtins with their
-/// appropriate builtin ID # and mark any non-portable builtin identifiers as
-/// such.
-void Builtin::Context::initializeBuiltins(IdentifierTable &Table,
-                                          const LangOptions &LangOpts) {
-  {
-    unsigned ID = 0;
-    llvm::SmallString<256> NameBuf;
-    // Step #1: mark all target-independent builtins with their ID's.
-    for (const auto &Shard : BuiltinShards)
-      for (const auto &I : Shard.Infos) {
-        // If this is a real builtin (ID != 0) and is supported, add it.
-        if (ID != 0 && builtinIsSupported(*Shard.Strings, I, LangOpts))
-          Table.get(getBuiltinNameInto(Shard, I, NameBuf)).setBuiltinID(ID);
-        ++ID;
-      }
-    assert(ID == FirstTSBuiltin && "Should have added all non-target IDs!");
+/// A hash table from builtin names to builtin IDs, for a sequence of shards.
+///
+/// There's one index per sequence of shards and process, built on first use
+/// and immutable afterwards. It's much smaller than registering every builtin
+/// in every identifier table, which would mean ~12,000 identifiers for AArch64
+/// targets, while a typical translation unit or module uses a few dozen of
+/// them.
+class Builtin::NameIndex {
+  /// Open addressing with linear probing. A slot holds the hash of the name in
+  /// the upper 32 bits and the builtin ID in the lower 32 bits, or zero if
+  /// it's empty (zero is \c NotBuiltin).
+  std::unique_ptr<uint64_t[]> Slots;
+  size_t Mask = 0;
 
-    // Step #2: Register target-specific builtins.
-    for (const auto &Shard : TargetShards)
-      for (const auto &I : Shard.Infos) {
-        if (builtinIsSupported(*Shard.Strings, I, LangOpts))
-          Table.get(getBuiltinNameInto(Shard, I, NameBuf)).setBuiltinID(ID);
-        ++ID;
-      }
-
-    // Step #3: Register target-specific builtins for AuxTarget.
-    for (const auto &Shard : AuxTargetShards)
-      for (const auto &I : Shard.Infos) {
-        Table.get(getBuiltinNameInto(Shard, I, NameBuf)).setBuiltinID(ID);
-        ++ID;
-      }
+  static uint32_t hash(StringRef Name) {
+    return static_cast<uint32_t>(llvm::xxh3_64bits(Name));
   }
 
-  // Step #4: Unregister any builtins specified by -fno-builtin-foo.
-  for (llvm::StringRef Name : LangOpts.NoBuiltinFuncs) {
-    bool InStdNamespace = Name.consume_front("std-");
-    auto NameIt = Table.find(Name);
-    if (NameIt != Table.end()) {
-      unsigned ID = NameIt->second->getBuiltinID();
-      if (ID != Builtin::NotBuiltin && isPredefinedLibFunction(ID) &&
-          isInStdNamespace(ID) == InStdNamespace) {
-        NameIt->second->clearBuiltinID();
+public:
+  explicit NameIndex(ArrayRef<InfosShard> Shards) {
+    size_t NumNames = 0;
+    for (const InfosShard &Shard : Shards)
+      NumNames += Shard.Infos.size();
+    // Keep the load factor at or below 1/2.
+    size_t NumSlots = llvm::PowerOf2Ceil(NumNames * 2);
+    Slots = std::make_unique<uint64_t[]>(NumSlots);
+    Mask = NumSlots - 1;
+    unsigned ID = 0;
+    SmallString<256> NameBuf;
+    for (const InfosShard &Shard : Shards) {
+      for (const Info &I : Shard.Infos) {
+        // Skip the "not a builtin" entry.
+        if (ID != NotBuiltin) {
+          uint32_t Hash = hash(getBuiltinNameInto(Shard, I, NameBuf));
+          size_t Slot = Hash & Mask;
+          while (Slots[Slot])
+            Slot = (Slot + 1) & Mask;
+          Slots[Slot] = (uint64_t(Hash) << 32) | ID;
+        }
+        ++ID;
       }
     }
   }
+
+  /// Call \p Fn with the ID of each builtin that might be named \p Name.
+  template <typename FnT> void forEachCandidate(StringRef Name, FnT Fn) const {
+    uint32_t Hash = hash(Name);
+    for (size_t Slot = Hash & Mask; uint64_t Entry = Slots[Slot];
+         Slot = (Slot + 1) & Mask)
+      if (Entry >> 32 == Hash)
+        Fn(static_cast<uint32_t>(Entry));
+  }
+};
+
+void Builtin::Context::updateNameIndex() {
+  SmallVector<InfosShard, 16> Shards;
+  llvm::append_range(Shards, BuiltinShards);
+  llvm::append_range(Shards, TargetShards);
+  llvm::append_range(Shards, AuxTargetShards);
+  using ShardKey = std::pair<const Info *, size_t>;
+  SmallVector<ShardKey, 16> Key;
+  for (const InfosShard &Shard : Shards)
+    Key.emplace_back(Shard.Infos.data(), Shard.Infos.size());
+
+  // The indices are built on first use and live until the process exits.
+  // They're deliberately leaked so that nothing is destroyed at exit while
+  // another thread might still be creating identifiers. A process sees only a
+  // handful of target and aux target combinations, so a linear search is fine.
+  struct Entry {
+    SmallVector<ShardKey, 16> Key;
+    NameIndex Index;
+  };
+  static std::mutex &Mutex = *new std::mutex;
+  static auto &Indices = *new std::vector<std::unique_ptr<Entry>>;
+  std::lock_guard<std::mutex> Lock(Mutex);
+  for (const auto &E : Indices) {
+    if (E->Key == Key) {
+      Names = &E->Index;
+      return;
+    }
+  }
+  Indices.push_back(
+      std::make_unique<Entry>(Entry{std::move(Key), NameIndex(Shards)}));
+  Names = &Indices.back()->Index;
+}
+
+void Builtin::Context::initializeBuiltins(IdentifierTable &Table,
+                                          const LangOptions &LangOpts) {
+  this->LangOpts = &LangOpts;
+  if (!Names)
+    updateNameIndex();
+  Table.setBuiltinInfo(*this);
+}
+
+unsigned Builtin::Context::lookupBuiltinID(StringRef Name) const {
+  // This needs to behave as if the builtins were registered in the order of
+  // their IDs, with later registrations overriding earlier ones: aux target
+  // builtins win over target builtins, which win over target-independent
+  // ones. Aux target builtins are registered even if unsupported.
+  unsigned Result = NotBuiltin;
+  Names->forEachCandidate(Name, [&](unsigned ID) {
+    if (ID <= Result)
+      return;
+    const auto &[Shard, I] = getShardAndInfo(ID);
+    StringRef Unprefixed = Name;
+    if (Unprefixed.consume_front(Shard.NamePrefix) &&
+        Unprefixed == (*Shard.Strings)[I.Offsets.Name] &&
+        (isAuxBuiltinID(ID) ||
+         builtinIsSupported(*Shard.Strings, I, *LangOpts)))
+      Result = ID;
+  });
+  return Result;
+}
+
+void Builtin::Context::assignBuiltinID(IdentifierInfo &II) const {
+  StringRef Name = II.getName();
+  unsigned ID = lookupBuiltinID(Name);
+  if (ID == NotBuiltin)
+    return;
+
+  // Library builtins can be disabled with -fno-builtin-foo, or with
+  // -fno-builtin-std-foo for those in namespace std.
+  if (isPredefinedLibFunction(ID)) {
+    bool InStdNamespace = isInStdNamespace(ID);
+    for (StringRef NoBuiltin : LangOpts->NoBuiltinFuncs)
+      if (NoBuiltin.consume_front("std-") == InStdNamespace &&
+          NoBuiltin == Name)
+        return;
+  }
+
+  II.setBuiltinID(ID);
+}
+
+void Builtin::Context::forEachBuiltinName(
+    llvm::function_ref<void(StringRef)> Fn) const {
+  if (!LangOpts)
+    return;
+  llvm::SmallString<256> NameBuf;
+  for (const auto &Shard : BuiltinShards)
+    for (const auto &I : Shard.Infos)
+      if (!(*Shard.Strings)[I.Offsets.Name].empty() &&
+          builtinIsSupported(*Shard.Strings, I, *LangOpts))
+        Fn(getBuiltinNameInto(Shard, I, NameBuf));
+  for (const auto &Shard : TargetShards)
+    for (const auto &I : Shard.Infos)
+      if (builtinIsSupported(*Shard.Strings, I, *LangOpts))
+        Fn(getBuiltinNameInto(Shard, I, NameBuf));
+  for (const auto &Shard : AuxTargetShards)
+    for (const auto &I : Shard.Infos)
+      Fn(getBuiltinNameInto(Shard, I, NameBuf));
 }
 
 unsigned Builtin::Context::getRequiredVectorWidth(unsigned ID) const {

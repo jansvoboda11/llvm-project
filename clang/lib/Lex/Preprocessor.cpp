@@ -217,6 +217,11 @@ void Preprocessor::Initialize(const TargetInfo &Target,
   // Populate the identifier table with info about keywords for the current language.
   Identifiers.AddKeywords(LangOpts);
 
+  // Make the identifier table assign builtin IDs. This is done before any AST
+  // file gets loaded, so that what they record about builtins takes
+  // precedence.
+  BuiltinInfo->initializeBuiltins(Identifiers, LangOpts);
+
   // Initialize the __FTL_EVAL_METHOD__ macro to the TargetInfo.
   setTUFPEvalMethod(getTargetInfo().getFPEvalMethod());
 

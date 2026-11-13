@@ -16,6 +16,7 @@
 #define LLVM_CLANG_BASIC_BUILTINS_H
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
@@ -29,6 +30,7 @@
 
 namespace clang {
 class TargetInfo;
+class IdentifierInfo;
 class IdentifierTable;
 class LangOptions;
 
@@ -229,6 +231,9 @@ struct InfosShard {
       CLANG_TARGET_BUILTIN_DETAIL_STR_OFFSETS(ID, TYPE, ATTRS, FEATURE),       \
       HeaderDesc::HEADER, LANG},
 
+/// A hash table from builtin names to builtin IDs.
+class NameIndex;
+
 /// Holds information about both target-independent and
 /// target-specific builtins, allowing easy queries by clients.
 ///
@@ -244,6 +249,21 @@ class Context {
   unsigned NumTargetBuiltins = 0;
   unsigned NumAuxTargetBuiltins = 0;
 
+  /// The builtin IDs by name, for BuiltinShards, TargetShards and
+  /// AuxTargetShards. Immutable and shared by all contexts with the same
+  /// shards in the process. Set by \c initializeBuiltins() and kept in sync
+  /// with the shards by \c InitializeTarget().
+  const NameIndex *Names = nullptr;
+
+  /// Point \c Names at the index for the current shards.
+  void updateNameIndex();
+
+  /// The language options passed to \c initializeBuiltins().
+  const LangOptions *LangOpts = nullptr;
+
+  /// Return the ID of the builtin named \p Name, ignoring -fno-builtin-*.
+  unsigned lookupBuiltinID(llvm::StringRef Name) const;
+
 public:
   Context();
 
@@ -251,10 +271,26 @@ public:
   /// \param AuxTarget Target info to incorporate builtins from. May be nullptr.
   void InitializeTarget(const TargetInfo &Target, const TargetInfo *AuxTarget);
 
-  /// Mark the identifiers for all the builtins with their
-  /// appropriate builtin ID # and mark any non-portable builtin identifiers as
-  /// such.
-  void initializeBuiltins(IdentifierTable &Table, const LangOptions& LangOpts);
+  /// Make \p Table mark the identifiers for all the builtins supported by
+  /// \p LangOpts with their builtin ID. The identifiers aren't created
+  /// upfront: \p Table assigns the builtin ID when it creates an identifier.
+  ///
+  /// This is done by \c Preprocessor::Initialize() for its identifier table.
+  /// \p LangOpts must outlive this context.
+  void initializeBuiltins(IdentifierTable &Table, const LangOptions &LangOpts);
+  void initializeBuiltins(IdentifierTable &Table,
+                          const LangOptions &&LangOpts) = delete;
+
+  /// Set the builtin ID of \p II if it names a builtin. Called by the
+  /// identifier table passed to \c initializeBuiltins() for each identifier
+  /// it creates.
+  void assignBuiltinID(IdentifierInfo &II) const;
+
+  /// Call \p Fn with the name of every builtin supported by the language
+  /// options passed to \c initializeBuiltins(), whether or not the identifier
+  /// table contains an identifier for it. The order is unspecified, and
+  /// names might repeat.
+  void forEachBuiltinName(llvm::function_ref<void(llvm::StringRef)> Fn) const;
 
   /// Return the identifier name for the specified builtin,
   /// e.g. "__builtin_abs".

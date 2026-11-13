@@ -699,6 +699,9 @@ class IdentifierTable {
 
   IdentifierInfoLookup* ExternalLookup;
 
+  /// Assigns builtin IDs to identifiers as they get created.
+  const Builtin::Context *Builtins = nullptr;
+
 public:
   /// Create the identifier table.
   explicit IdentifierTable(IdentifierInfoLookup *ExternalLookup = nullptr);
@@ -717,6 +720,11 @@ public:
   IdentifierInfoLookup *getExternalIdentifierLookup() const {
     return ExternalLookup;
   }
+
+  /// Assign builtin IDs from \p Builtins to the identifiers in the table, and
+  /// to every identifier that gets created from now on. This lets the table
+  /// avoid creating identifiers for all builtins upfront.
+  void setBuiltinInfo(const Builtin::Context &Builtins);
 
   llvm::BumpPtrAllocator& getAllocator() {
     return HashTable.getAllocator();
@@ -744,6 +752,9 @@ public:
     // Make sure getName() knows how to find the IdentifierInfo
     // contents.
     II->Entry = &Entry;
+
+    if (Builtins)
+      Builtins->assignBuiltinID(*II);
 
     return *II;
   }
@@ -775,6 +786,9 @@ public:
     // Make sure getName() knows how to find the IdentifierInfo
     // contents.
     II->Entry = &Entry;
+
+    if (Builtins)
+      Builtins->assignBuiltinID(*II);
 
     // If this is the 'import' or 'module' contextual keyword, mark it as such.
     if (Name == "import")
