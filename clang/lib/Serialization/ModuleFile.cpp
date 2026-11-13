@@ -13,6 +13,7 @@
 
 #include "clang/Serialization/ModuleFile.h"
 #include "ASTReaderInternals.h"
+#include "clang/Basic/MemoryUsage.h"
 #include "clang/Serialization/ContinuousRangeMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Compiler.h"
@@ -84,4 +85,30 @@ LLVM_DUMP_METHOD void ModuleFile::dump() {
 
   llvm::errs() << "  Base decl index: " << BaseDeclIndex << '\n'
                << "  Number of decls: " << LocalNumDecls << '\n';
+}
+
+size_t ModuleFile::getHeapMemoryUsage() const {
+  size_t Size = clang::getHeapMemoryUsage(ModuleName) +
+                clang::getHeapMemoryUsage(BaseDirectory) +
+                clang::getHeapMemoryUsage(OriginalSourceFileName) +
+                clang::getHeapMemoryUsage(ActualOriginalSourceFileName) +
+                clang::getHeapMemoryUsage(ModuleMapPath) +
+                getBufferHeapMemoryUsage(DirectoryDependencies) +
+                SearchPathUsage.getMemorySize() + VFSUsage.getMemorySize() +
+                getBufferHeapMemoryUsage(ExtensionReaders) +
+                getBufferHeapMemoryUsage(InputFilesLoaded) +
+                getBufferHeapMemoryUsage(InputFileInfosLoaded) +
+                getBufferHeapMemoryUsage(PreloadIdentifierOffsets) +
+                getBufferHeapMemoryUsage(ObjCCategories) +
+                getBufferHeapMemoryUsage(PragmaDiagMappings) +
+                getBufferHeapMemoryUsage(TransitiveImports);
+  for (const std::string &Dependency : DirectoryDependencies)
+    Size += clang::getHeapMemoryUsage(Dependency);
+  // The file name only exposes its contents, approximate the string.
+  if (FileName.str().size() >= sizeof(std::string))
+    Size += FileName.str().size() + 1;
+  // Set vectors don't expose their storage, approximate it with a vector of
+  // elements plus a set of roughly twice the size.
+  Size += (ImportedBy.size() + Imports.size()) * sizeof(ModuleFile *) * 3;
+  return Size;
 }

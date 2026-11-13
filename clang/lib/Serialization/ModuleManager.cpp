@@ -14,6 +14,7 @@
 #include "clang/Serialization/ModuleManager.h"
 #include "clang/Basic/FileManager.h"
 #include "clang/Basic/LLVM.h"
+#include "clang/Basic/MemoryUsage.h"
 #include "clang/Lex/HeaderSearch.h"
 #include "clang/Lex/ModuleMap.h"
 #include "clang/Serialization/GlobalModuleIndex.h"
@@ -507,3 +508,14 @@ void ModuleManager::viewGraph() {
   llvm::ViewGraph(*this, "Modules");
 }
 #endif
+
+size_t ModuleManager::getTotalMemory() const {
+  size_t Size = getBufferHeapMemoryUsage(Chain) +
+                getBufferHeapMemoryUsage(PCHChain) +
+                getBufferHeapMemoryUsage(Roots) + Modules.getMemorySize() +
+                getBufferHeapMemoryUsage(VisitOrder) +
+                getBufferHeapMemoryUsage(ModulesInCommonWithGlobalIndex);
+  for (const auto &MF : Chain)
+    Size += sizeof(*MF) + MF->getHeapMemoryUsage();
+  return Size;
+}

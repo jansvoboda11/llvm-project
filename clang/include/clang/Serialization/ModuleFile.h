@@ -577,6 +577,10 @@ public:
 
   /// Dump debugging output for this module.
   void dump();
+
+  /// Returns the heap memory owned by this module file, not including the
+  /// abbreviations of its bitstream cursors and the memory buffer.
+  size_t getHeapMemoryUsage() const;
 };
 
 } // namespace serialization

@@ -54,6 +54,7 @@
 #include "clang/Basic/IdentifierTable.h"
 #include "clang/Basic/LLVM.h"
 #include "clang/Basic/LangOptions.h"
+#include "clang/Basic/MemoryUsage.h"
 #include "clang/Basic/Module.h"
 #include "clang/Basic/ObjCRuntime.h"
 #include "clang/Basic/OpenACCKinds.h"
@@ -9348,6 +9349,19 @@ LLVM_DUMP_METHOD void ASTReader::dump() {
 
 /// Return the amount of memory used by memory buffers, breaking down
 /// by heap-backed versus mmap'ed memory.
+size_t ASTReader::getTotalMemory() const {
+  return ModuleMgr.getTotalMemory() + getHeapMemoryUsage(ModuleFileExtensions) +
+         getBufferHeapMemoryUsage(IdentifiersLoaded) +
+         getBufferHeapMemoryUsage(MacrosLoaded) + LoadedUndefs.getMemorySize() +
+         getBufferHeapMemoryUsage(SubmodulesLoaded) +
+         getBufferHeapMemoryUsage(SelectorsLoaded) +
+         SelectorGeneration.getMemorySize() +
+         SelectorOutOfDate.getMemorySize() +
+         IdentifierGeneration.getMemorySize() +
+         RelatedDeclsMap.getMemorySize() + FileDeclIDs.getMemorySize() +
+         getHeapMemoryUsage(isysroot);
+}
+
 void ASTReader::getMemoryBufferSizes(MemoryBufferSizes &sizes) const {
   for (ModuleFile &I : ModuleMgr) {
     if (llvm::MemoryBuffer *buf = I.Buffer) {

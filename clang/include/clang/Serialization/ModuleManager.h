@@ -243,6 +243,10 @@ public:
   /// Number of modules loaded
   unsigned size() const { return Chain.size(); }
 
+  /// Returns the total memory allocated by the module manager, including the
+  /// module files, but not their memory buffers.
+  size_t getTotalMemory() const;
+
   using ASTFileSignatureReader = ASTFileSignature (*)(StringRef);
 
   /// Attempts to create a new module and add it to the list of known

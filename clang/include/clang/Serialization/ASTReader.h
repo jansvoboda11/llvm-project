@@ -2268,6 +2268,11 @@ public:
   /// by heap-backed versus mmap'ed memory.
   void getMemoryBufferSizes(MemoryBufferSizes &sizes) const override;
 
+  /// Returns the total memory allocated by the reader for the loaded module
+  /// files and for the entities loaded from them, not including the memory
+  /// buffers and transient state used during deserialization.
+  size_t getTotalMemory() const;
+
   /// Initialize the semantic source with the Sema instance
   /// being used to perform semantic analysis on the abstract syntax
   /// tree.
