@@ -47,6 +47,10 @@ struct CachedFileContents {
   std::atomic<const std::optional<DependencyDirectivesTy> *> DepDirectives;
 
   ~CachedFileContents() { delete DepDirectives.load(); }
+
+  /// Returns the heap memory owned by the contents, including the original
+  /// buffer if it isn't memory-mapped.
+  size_t getHeapMemoryUsage() const;
 };
 
 /// An in-memory representation of a file system entity that is of interest to
@@ -107,6 +111,11 @@ public:
 
   /// \returns The error.
   std::error_code getError() const { return MaybeStat.getError(); }
+
+  /// Returns the heap memory owned by the contents of this entry, if any.
+  size_t getContentsHeapMemoryUsage() const {
+    return Contents ? Contents->getHeapMemoryUsage() : 0;
+  }
 
   /// \returns The entry status with empty filename.
   llvm::vfs::Status getStatus() const {
@@ -260,6 +269,10 @@ public:
   std::vector<OutOfDateEntry>
   getOutOfDateEntries(llvm::vfs::FileSystem &UnderlyingFS) const;
 
+  /// Returns the total memory allocated by the shared cache, including the
+  /// cached file contents and their directive tokens.
+  size_t getTotalMemory() const;
+
 private:
   std::unique_ptr<CacheShard[]> CacheShards;
   unsigned NumShards;
@@ -346,6 +359,10 @@ public:
   /// Returns true if the directive tokens are populated for this file entry,
   /// false if not (i.e. this entry is not a file or its scan fails).
   bool ensureDirectiveTokensArePopulated(EntryRef Entry);
+
+  /// Returns the total memory allocated by the local cache of this worker
+  /// filesystem, not including entries owned by the shared cache.
+  size_t getTotalMemory() const;
 
   /// \returns The scanned preprocessor directive tokens of the file that are
   /// used to speed up preprocessing, if available.

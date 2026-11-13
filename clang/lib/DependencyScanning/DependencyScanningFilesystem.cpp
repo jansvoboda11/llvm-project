@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang/DependencyScanning/DependencyScanningFilesystem.h"
+#include "clang/Basic/MemoryUsage.h"
 #include "clang/DependencyScanning/DependencyScanningService.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Threading.h"
@@ -106,6 +107,41 @@ DependencyScanningFilesystemSharedCache::getShardForUID(
     llvm::sys::fs::UniqueID UID) const {
   auto Hash = llvm::hash_combine(UID.getDevice(), UID.getFile());
   return CacheShards[Hash % NumShards];
+}
+
+size_t CachedFileContents::getHeapMemoryUsage() const {
+  size_t Size = getBufferHeapMemoryUsage(DepDirectiveTokens);
+  if (Original &&
+      Original->getBufferKind() == llvm::MemoryBuffer::MemoryBuffer_Malloc)
+    Size += Original->getBufferSize();
+  if (const auto *Directives = DepDirectives.load()) {
+    Size += sizeof(*Directives);
+    if (*Directives)
+      Size += getBufferHeapMemoryUsage(**Directives);
+  }
+  return Size;
+}
+
+size_t DependencyScanningFilesystemSharedCache::getTotalMemory() const {
+  size_t Size = NumShards * sizeof(CacheShard);
+  for (unsigned I = 0; I != NumShards; ++I) {
+    const CacheShard &Shard = CacheShards[I];
+    std::lock_guard<std::mutex> LockGuard(Shard.CacheLock);
+    Size += getHeapMemoryUsage(Shard.CacheByFilename) +
+            Shard.EntriesByUID.getMemorySize() +
+            Shard.EntryStorage.getTotalMemory() +
+            Shard.ContentsStorage.getTotalMemory() +
+            Shard.RealPathStorage.getTotalMemory();
+    // Each unique file has exactly one entry, which owns the contents.
+    for (const auto &[UID, State] : Shard.EntriesByUID)
+      if (State.Entry)
+        Size += State.Entry->getContentsHeapMemoryUsage();
+    for (const auto &Entry : Shard.CacheByFilename)
+      if (const CachedRealPath *RealPath = Entry.second.RealPath)
+        if (*RealPath)
+          Size += getHeapMemoryUsage(**RealPath);
+  }
+  return Size;
 }
 
 std::vector<DependencyScanningFilesystemSharedCache::OutOfDateEntry>
@@ -567,3 +603,9 @@ DependencyScanningWorkerFilesystem::tryGetFilenameForLookup(
 }
 
 const char DependencyScanningWorkerFilesystem::ID = 0;
+
+size_t DependencyScanningWorkerFilesystem::getTotalMemory() const {
+  return getHeapMemoryUsage(LocalCache) + LocalEntryStorage.getTotalMemory() +
+         LocalContentsStorage.getTotalMemory() +
+         LocalRealPathStorage.getTotalMemory();
+}

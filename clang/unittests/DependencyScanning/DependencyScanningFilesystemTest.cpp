@@ -108,6 +108,29 @@ TEST(DependencyScanningFilesystem, OpenFileAndGetBufferRepeatedly) {
   EXPECT_EQ(Buf11->getBuffer(), "content");
 }
 
+TEST(DependencyScanningFilesystem, TotalMemoryIncludesContents) {
+  auto InMemoryFS = llvm::makeIntrusiveRefCnt<llvm::vfs::InMemoryFileSystem>();
+  InMemoryFS->setCurrentWorkingDirectory("/");
+  std::string Contents;
+  for (unsigned I = 0; I != 1000; ++I)
+    Contents += "#include \"header" + std::to_string(I) + ".h\"\n";
+  InMemoryFS->addFile("/foo.h", 0, llvm::MemoryBuffer::getMemBuffer(Contents));
+
+  DependencyScanningService Service({});
+  DependencyScanningWorkerFilesystem DepFS(Service, InMemoryFS);
+  size_t Before = Service.getSharedCache().getTotalMemory();
+
+  auto Entry = DepFS.getOrCreateFileSystemEntry("/foo.h");
+  ASSERT_TRUE(Entry);
+  ASSERT_TRUE(DepFS.ensureDirectiveTokensArePopulated(*Entry));
+  size_t After = Service.getSharedCache().getTotalMemory();
+
+  // The cache owns the contents and at least one token per include directive.
+  EXPECT_GE(After - Before,
+            Contents.size() +
+                1000 * sizeof(clang::dependency_directives_scan::Token));
+}
+
 TEST(DependencyScanningWorkerFilesystem, CacheStatusFailures) {
   auto InMemoryFS = llvm::makeIntrusiveRefCnt<llvm::vfs::InMemoryFileSystem>();
 
