@@ -333,6 +333,10 @@ private:
 public:
   void PrintStats() const;
 
+  /// Return the total amount of memory allocated by the file manager, including
+  /// the file and directory entries.
+  size_t getTotalMemory() const;
+
   /// Import statistics from a child FileManager and add them to this current
   /// FileManager.
   void AddStats(const FileManager &Other);

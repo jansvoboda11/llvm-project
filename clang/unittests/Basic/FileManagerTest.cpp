@@ -30,6 +30,22 @@ protected:
   std::unique_ptr<MemoryBuffer> EmptyBuf = MemoryBuffer::getMemBuffer("");
 };
 
+TEST_F(FileManagerTest, TotalMemoryIncludesEntries) {
+  constexpr unsigned NumFiles = 100;
+  for (unsigned I = 0; I != NumFiles; ++I)
+    FS->addFile("/dir/file" + std::to_string(I) + ".h", ModTime,
+                MemoryBuffer::getMemBuffer(""));
+
+  size_t Before = manager.getTotalMemory();
+  for (unsigned I = 0; I != NumFiles; ++I)
+    ASSERT_THAT_EXPECTED(
+        manager.getFileRef("/dir/file" + std::to_string(I) + ".h"),
+        llvm::Succeeded());
+  size_t After = manager.getTotalMemory();
+
+  EXPECT_GE(After - Before, NumFiles * sizeof(FileEntry));
+}
+
 // When a virtual file is added, its getDir() field has correct name.
 TEST_F(FileManagerTest, getVirtualFileSetsTheDirFieldCorrectly) {
   FileEntryRef file = manager.getVirtualFileRef("foo.cpp", 42, 0);

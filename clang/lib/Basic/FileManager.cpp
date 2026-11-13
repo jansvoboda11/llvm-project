@@ -17,6 +17,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang/Basic/FileManager.h"
+#include "clang/Basic/MemoryUsage.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Config/llvm-config.h"
@@ -708,6 +709,33 @@ void FileManager::AddStats(const FileManager &Other) {
   NumFileLookups += Other.NumFileLookups;
   NumDirCacheMisses += Other.NumDirCacheMisses;
   NumFileCacheMisses += Other.NumFileCacheMisses;
+}
+
+size_t FileManager::getTotalMemory() const {
+  size_t Size =
+      FilesAlloc.getTotalMemory() + DirsAlloc.getTotalMemory() +
+      UniqueRealDirs.getMemorySize() + UniqueRealFiles.getMemorySize() +
+      getBufferHeapMemoryUsage(VirtualDirectoryEntries) +
+      getBufferHeapMemoryUsage(VirtualFileEntries) +
+      getBufferHeapMemoryUsage(BypassFileEntries) +
+      getHeapMemoryUsage(SeenDirEntries) + getHeapMemoryUsage(SeenFileEntries) +
+      CanonicalNames.getMemorySize() + CanonicalNameStorage.getTotalMemory();
+  if (SeenBypassFileEntries)
+    Size += sizeof(*SeenBypassFileEntries) +
+            getHeapMemoryUsage(*SeenBypassFileEntries);
+  auto AddFileEntry = [&](const FileEntry &FE) {
+    Size += getHeapMemoryUsage(FE.RealPathName);
+    if (FE.Content &&
+        FE.Content->getBufferKind() == llvm::MemoryBuffer::MemoryBuffer_Malloc)
+      Size += FE.Content->getBufferSize();
+  };
+  for (const auto &[UID, FE] : UniqueRealFiles)
+    AddFileEntry(*FE);
+  for (const FileEntry *FE : VirtualFileEntries)
+    AddFileEntry(*FE);
+  for (const FileEntry *FE : BypassFileEntries)
+    AddFileEntry(*FE);
+  return Size;
 }
 
 void FileManager::PrintStats() const {
