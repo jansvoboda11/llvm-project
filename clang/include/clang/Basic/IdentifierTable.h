@@ -722,6 +722,10 @@ public:
     return HashTable.getAllocator();
   }
 
+  /// Return the total amount of memory allocated for managing identifiers,
+  /// including the identifiers themselves.
+  size_t getTotalMemory() const;
+
   /// Return the identifier token info for the specified named
   /// identifier.
   IdentifierInfo &get(StringRef Name) {

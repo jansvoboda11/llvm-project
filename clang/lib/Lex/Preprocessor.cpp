@@ -30,6 +30,7 @@
 #include "clang/Basic/IdentifierTable.h"
 #include "clang/Basic/LLVM.h"
 #include "clang/Basic/LangOptions.h"
+#include "clang/Basic/MemoryUsage.h"
 #include "clang/Basic/Module.h"
 #include "clang/Basic/SourceLocation.h"
 #include "clang/Basic/SourceManager.h"
@@ -378,15 +379,27 @@ Preprocessor::macros(bool IncludeExternalMacros) const {
 }
 
 size_t Preprocessor::getTotalMemory() const {
-  return BP.getTotalMemory()
-    + llvm::capacity_in_bytes(MacroExpandedTokens)
-    + Predefines.capacity() /* Predefines buffer. */
-    // FIXME: Include sizes from all submodules, and include MacroInfo sizes,
-    // and ModuleMacros.
-    + llvm::capacity_in_bytes(CurSubmoduleState->Macros)
-    + llvm::capacity_in_bytes(PragmaPushMacroInfo)
-    + llvm::capacity_in_bytes(PoisonReasons)
-    + llvm::capacity_in_bytes(CommentHandlers);
+  // Note: Macro infos, their tokens and module macros are allocated by BP.
+  size_t Size =
+      BP.getTotalMemory() + Identifiers.getTotalMemory() +
+      Selectors.getTotalMemory() +
+      getBufferHeapMemoryUsage(MacroExpandedTokens) +
+      getHeapMemoryUsage(Predefines) +
+      llvm::capacity_in_bytes(PragmaPushMacroInfo) +
+      PoisonReasons.getMemorySize() +
+      getBufferHeapMemoryUsage(CommentHandlers) + CheckPoints.getMemorySize() +
+      IncludedFiles.getMemorySize() + LeafModuleMacros.getMemorySize() +
+      AnnotationInfos.getMemorySize() + getBufferHeapMemoryUsage(CachedTokens) +
+      getHeapMemoryUsage(DeferredGMFInputs);
+  // FIXME: Include the buckets of ModuleMacros.
+  Size += llvm::capacity_in_bytes(NullSubmoduleState.Macros);
+  for (const auto &[M, State] : Submodules)
+    // Each submodule state is a separately allocated tree node.
+    Size += sizeof(State) + 4 * sizeof(void *) +
+            llvm::capacity_in_bytes(State.Macros);
+  for (const auto &[II, Infos] : PragmaPushMacroInfo)
+    Size += getBufferHeapMemoryUsage(Infos);
+  return Size;
 }
 
 /// Compares macro tokens with a specified token value sequence.

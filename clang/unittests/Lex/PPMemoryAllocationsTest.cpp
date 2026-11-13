@@ -45,6 +45,28 @@ protected:
   IntrusiveRefCntPtr<TargetInfo> Target;
 };
 
+TEST_F(PPMemoryAllocationsTest, PPTotalMemoryIncludesIdentifiers) {
+  SourceMgr.setMainFileID(
+      SourceMgr.createFileID(llvm::MemoryBuffer::getMemBuffer("")));
+
+  HeaderSearchOptions HSOpts;
+  TrivialModuleLoader ModLoader;
+  HeaderSearch HeaderInfo(HSOpts, SourceMgr, Diags, LangOpts, Target.get());
+  PreprocessorOptions PPOpts;
+  Preprocessor PP(PPOpts, Diags, LangOpts, SourceMgr, HeaderInfo, ModLoader,
+                  /*IILookup =*/nullptr,
+                  /*OwnsHeaderSearch =*/false);
+  PP.Initialize(*Target);
+
+  // Initializing the preprocessor registers keywords and builtins.
+  const IdentifierTable &Identifiers = PP.getIdentifierTable();
+  EXPECT_GE(Identifiers.getTotalMemory(),
+            Identifiers.size() * sizeof(IdentifierInfo));
+  EXPECT_GE(PP.getTotalMemory(),
+            PP.getPreprocessorAllocator().getTotalMemory() +
+                Identifiers.getTotalMemory());
+}
+
 TEST_F(PPMemoryAllocationsTest, PPMacroDefinesAllocations) {
   std::string Source;
   size_t NumMacros = 1000000;

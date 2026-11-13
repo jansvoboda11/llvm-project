@@ -15,6 +15,7 @@
 #include "clang/Basic/CharInfo.h"
 #include "clang/Basic/DiagnosticLex.h"
 #include "clang/Basic/LangOptions.h"
+#include "clang/Basic/MemoryUsage.h"
 #include "clang/Basic/OperatorKinds.h"
 #include "clang/Basic/Specifiers.h"
 #include "clang/Basic/TargetBuiltins.h"
@@ -737,6 +738,11 @@ std::string SelectorTable::getPropertyNameFromSetterSelector(Selector Sel) {
   StringRef Name = Sel.getNameForSlot(0);
   assert(Name.starts_with("set") && "invalid setter name");
   return (Twine(toLowercase(Name[3])) + Name.drop_front(4)).str();
+}
+
+size_t IdentifierTable::getTotalMemory() const {
+  // The identifier infos are allocated by the hash table's allocator.
+  return getHeapMemoryUsage(HashTable);
 }
 
 size_t SelectorTable::getTotalMemory() const {
