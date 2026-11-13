@@ -17,6 +17,7 @@
 #include "clang/Basic/FileManager.h"
 #include "clang/Basic/LLVM.h"
 #include "clang/Basic/LangOptions.h"
+#include "clang/Basic/MemoryUsage.h"
 #include "clang/Basic/Module.h"
 #include "clang/Basic/SourceLocation.h"
 #include "clang/Basic/SourceManager.h"
@@ -1654,6 +1655,57 @@ ModuleMap::canonicalizeModuleMapPath(SmallVectorImpl<char> &Path) {
 void ModuleMap::addAdditionalModuleMapFile(const Module *M,
                                            FileEntryRef ModuleMap) {
   AdditionalModMaps[M].insert(ModuleMap);
+}
+
+template <typename MapT>
+static size_t getTinyPtrVectorsHeapMemoryUsage(const MapT &Map) {
+  size_t Size = 0;
+  for (const auto &[Key, Modules] : Map)
+    if (Modules.size() > 1)
+      Size += Modules.size() * sizeof(Module *);
+  return Size;
+}
+
+size_t ModuleMap::getTotalMemory() const {
+  size_t Size =
+      ModulesAlloc.getTotalMemory() + getBufferHeapMemoryUsage(Callbacks) +
+      getBufferHeapMemoryUsage(PendingSubmodules) +
+      getHeapMemoryUsage(Modules) + CachedModuleLoads.getMemorySize() +
+      getHeapMemoryUsage(PendingLinkAsModule) + Headers.getMemorySize() +
+      LazyHeadersBySize.getMemorySize() + LazyHeadersByModTime.getMemorySize() +
+      UmbrellaDirs.getMemorySize() + HeaderOwnerLocs.getMemorySize() +
+      DiagnosedDuplicateHeaders.getMemorySize() +
+      ModuleScopeIDs.getMemorySize() + InferredDirectories.getMemorySize() +
+      InferredModuleAllowedBy.getMemorySize() +
+      AdditionalModMaps.getMemorySize() + LoadedModuleMap.getMemorySize() +
+      ParsedModuleMap.getMemorySize() + ModuleMapLocalFileID.getMemorySize() +
+      getBufferHeapMemoryUsage(ParsedModuleMaps) +
+      getHeapMemoryUsage(ParsedModules);
+
+  // Top-level modules account for the memory owned by their submodules.
+  for (const auto &Entry : Modules)
+    Size += Entry.second->getHeapMemoryUsage();
+  for (const Module *M : PendingSubmodules)
+    Size += M->getHeapMemoryUsage();
+
+  for (const auto &[File, KnownHeaders] : Headers)
+    Size += getBufferHeapMemoryUsage(KnownHeaders);
+  Size += getTinyPtrVectorsHeapMemoryUsage(LazyHeadersBySize) +
+          getTinyPtrVectorsHeapMemoryUsage(LazyHeadersByModTime);
+  for (const auto &Entry : PendingLinkAsModule)
+    Size += getHeapMemoryUsage(Entry.second);
+  for (const auto &[Dir, Inferred] : InferredDirectories) {
+    Size += getBufferHeapMemoryUsage(Inferred.ExcludedModules);
+    for (const std::string &Excluded : Inferred.ExcludedModules)
+      Size += getHeapMemoryUsage(Excluded);
+  }
+  for (const auto &[M, ModMaps] : AdditionalModMaps)
+    Size += ModMaps.getMemorySize();
+  for (const auto &ModMap : ParsedModuleMaps)
+    Size += sizeof(*ModMap) + ModMap->getHeapMemoryUsage();
+  for (const auto &Entry : ParsedModules)
+    Size += getBufferHeapMemoryUsage(Entry.second);
+  return Size;
 }
 
 LLVM_DUMP_METHOD void ModuleMap::dump() {

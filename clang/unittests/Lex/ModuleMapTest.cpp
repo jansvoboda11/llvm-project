@@ -127,5 +127,21 @@ extern module C "../root/C.cppmap"
   ASSERT_TRUE(Seen.contains("C.cppmap"));
 }
 
+TEST_F(ModuleMapTest, TotalMemoryIncludesModules) {
+  constexpr unsigned NumModules = 100;
+  // Long enough not to fit into the small string buffer.
+  std::string Prefix(64, 'M');
+  std::string Contents;
+  for (unsigned I = 0; I != NumModules; ++I)
+    Contents += "module " + Prefix + std::to_string(I) + " {}\n";
+  addFile("/root/module.modulemap", Contents);
+
+  size_t Before = Map.getTotalMemory();
+  ASSERT_FALSE(loadRoot("/root/module.modulemap"));
+  size_t After = Map.getTotalMemory();
+
+  EXPECT_GE(After - Before, NumModules * (sizeof(Module) + Prefix.size()));
+}
+
 } // namespace
 } // namespace clang

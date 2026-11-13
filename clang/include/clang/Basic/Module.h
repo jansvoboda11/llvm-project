@@ -62,6 +62,9 @@ public:
 /// Describes the name of a module.
 using ModuleId = SmallVector<std::pair<std::string, SourceLocation>, 2>;
 
+/// Returns the heap memory owned by \p Id.
+size_t getHeapMemoryUsage(const ModuleId &Id);
+
 /// Deduplication key for a loaded module file in \c ModuleManager.
 ///
 /// For implicitly-built modules, this is a pointer representing the module
@@ -931,6 +934,11 @@ public:
   /// \param AllowStringLiterals If \c true, components that might not be
   ///        lexically valid as identifiers will be emitted as string literals.
   std::string getFullModuleName(bool AllowStringLiterals = false) const;
+
+  /// Returns the heap memory owned by this module and its submodules that have
+  /// been loaded so far, not including the memory of the module objects
+  /// themselves (those are owned by the \c ModuleMap).
+  size_t getHeapMemoryUsage() const;
 
   /// Whether the full name of this module is equal to joining
   /// \p nameParts with "."s.

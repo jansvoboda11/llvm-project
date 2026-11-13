@@ -809,6 +809,9 @@ public:
   /// Dump the contents of the module map, for debugging purposes.
   void dump();
 
+  /// Returns the total memory owned by the module map, including its modules.
+  size_t getTotalMemory() const;
+
   using module_iterator = llvm::StringMap<Module *>::const_iterator;
 
   module_iterator module_begin() const { return Modules.begin(); }

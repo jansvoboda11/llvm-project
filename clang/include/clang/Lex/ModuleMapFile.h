@@ -147,6 +147,9 @@ struct ModuleMapFile {
   bool ImplicitlyDiscovered;
   std::vector<TopLevelDecl> Decls;
 
+  /// Returns the heap memory owned by this module map file.
+  size_t getHeapMemoryUsage() const;
+
   void dump(llvm::raw_ostream &out) const;
 };
 

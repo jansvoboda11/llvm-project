@@ -14,6 +14,7 @@
 #include "clang/Lex/ModuleMapFile.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/LangOptions.h"
+#include "clang/Basic/MemoryUsage.h"
 #include "clang/Basic/Module.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Lex/LexDiagnostic.h"
@@ -1240,4 +1241,49 @@ void ModuleMapFile::dump(llvm::raw_ostream &out) const {
                           }),
         Decl);
   }
+}
+
+static size_t getDeclsHeapMemoryUsage(const std::vector<Decl> &Decls);
+
+static size_t getDeclHeapMemoryUsage(const Decl &D) {
+  return std::visit(
+      llvm::makeVisitor(
+          [](const RequiresDecl &D) {
+            return getBufferHeapMemoryUsage(D.Features);
+          },
+          [](const ModuleDecl &D) {
+            return getHeapMemoryUsage(D.Id) + getDeclsHeapMemoryUsage(D.Decls);
+          },
+          [](const ExportDecl &D) { return getHeapMemoryUsage(D.Id); },
+          [](const ExportAsDecl &D) { return getHeapMemoryUsage(D.Id); },
+          [](const ExternModuleDecl &D) { return getHeapMemoryUsage(D.Id); },
+          [](const UseDecl &D) { return getHeapMemoryUsage(D.Id); },
+          [](const ConfigMacrosDecl &D) {
+            return getBufferHeapMemoryUsage(D.Macros);
+          },
+          [](const ConflictDecl &D) { return getHeapMemoryUsage(D.Id); },
+          [](const auto &) -> size_t { return 0; }),
+      D);
+}
+
+static size_t getDeclsHeapMemoryUsage(const std::vector<Decl> &Decls) {
+  size_t Size = getBufferHeapMemoryUsage(Decls);
+  for (const Decl &D : Decls)
+    Size += getDeclHeapMemoryUsage(D);
+  return Size;
+}
+
+size_t ModuleMapFile::getHeapMemoryUsage() const {
+  size_t Size = getBufferHeapMemoryUsage(Decls);
+  for (const TopLevelDecl &D : Decls)
+    Size += std::visit(llvm::makeVisitor(
+                           [](const ModuleDecl &D) {
+                             return clang::getHeapMemoryUsage(D.Id) +
+                                    getDeclsHeapMemoryUsage(D.Decls);
+                           },
+                           [](const ExternModuleDecl &D) {
+                             return clang::getHeapMemoryUsage(D.Id);
+                           }),
+                       D);
+  return Size;
 }

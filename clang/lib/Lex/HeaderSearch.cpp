@@ -14,6 +14,7 @@
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/FileManager.h"
 #include "clang/Basic/IdentifierTable.h"
+#include "clang/Basic/MemoryUsage.h"
 #include "clang/Basic/Module.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Lex/DirectoryLookup.h"
@@ -1624,11 +1625,44 @@ bool HeaderSearch::ShouldEnterIncludeFile(Preprocessor &PP,
 }
 
 size_t HeaderSearch::getTotalMemory() const {
-  return SearchDirs.capacity()
-    + llvm::capacity_in_bytes(FileInfo)
-    + llvm::capacity_in_bytes(HeaderMaps)
-    + LookupFileCache.getAllocator().getTotalMemory()
-    + FrameworkMap.getAllocator().getTotalMemory();
+  size_t Size =
+      SearchDirToHSEntry.getMemorySize() +
+      getBufferHeapMemoryUsage(SearchDirs) +
+      SearchDirsUsage.capacity() / CHAR_BIT +
+      getHeapMemoryUsage(SearchDirHeaderMapIndex) +
+      getBufferHeapMemoryUsage(SystemHeaderPrefixes) +
+      getHeapMemoryUsage(ContextHash) +
+      getHeapMemoryUsage(SpecificModuleCachePath) +
+      llvm::capacity_in_bytes(FileInfo) + getHeapMemoryUsage(LookupFileCache) +
+      getHeapMemoryUsage(ShadowCheckedHeaders) +
+      getHeapMemoryUsage(FrameworkMap) + getBufferHeapMemoryUsage(HeaderMaps) +
+      DirectoryModuleMap.getMemorySize() + LoadedModuleMaps.getMemorySize() +
+      ParsedModuleMaps.getMemorySize() + IncludeNames.getMemorySize() +
+      getHeapMemoryUsage(FrameworkNames) + ModMap.getTotalMemory();
+  for (const auto &[Prefix, IsSystem] : SystemHeaderPrefixes)
+    Size += getHeapMemoryUsage(Prefix);
+  for (const auto &Entry : ShadowCheckedHeaders)
+    if (Entry.second.size() > 1)
+      Size += Entry.second.capacity() * sizeof(const FileEntry *);
+  if (IncludeAliases) {
+    Size += sizeof(*IncludeAliases) + getHeapMemoryUsage(*IncludeAliases);
+    for (const auto &Entry : *IncludeAliases)
+      Size += getHeapMemoryUsage(Entry.second);
+  }
+  for (const auto &[File, HM] : HeaderMaps)
+    Size += sizeof(*HM);
+  for (const auto &[Dir, State] : DirectoryModuleMap) {
+    Size += getHeapMemoryUsage(State.HeaderToModules) +
+            getBufferHeapMemoryUsage(State.UmbrellaDirModules) +
+            getBufferHeapMemoryUsage(State.UmbrellaHeaderModules);
+    for (const auto &Entry : State.HeaderToModules)
+      Size += getBufferHeapMemoryUsage(Entry.second);
+    for (const auto &[Path, Module] : State.UmbrellaDirModules)
+      Size += getHeapMemoryUsage(Path);
+  }
+  for (const auto &[File, Name] : IncludeNames)
+    Size += getBufferHeapMemoryUsage(Name);
+  return Size;
 }
 
 unsigned HeaderSearch::searchDirIdx(const DirectoryLookup &DL) const {

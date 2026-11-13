@@ -15,6 +15,7 @@
 #include "clang/Basic/CharInfo.h"
 #include "clang/Basic/FileManager.h"
 #include "clang/Basic/LangOptions.h"
+#include "clang/Basic/MemoryUsage.h"
 #include "clang/Basic/SourceLocation.h"
 #include "clang/Basic/TargetInfo.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -237,6 +238,85 @@ static void printModuleId(raw_ostream &OS, InputIter Begin, InputIter End,
 template<typename Container>
 static void printModuleId(raw_ostream &OS, const Container &C) {
   return printModuleId(OS, C.begin(), C.end());
+}
+
+size_t clang::getHeapMemoryUsage(const ModuleId &Id) {
+  size_t Size = getBufferHeapMemoryUsage(Id);
+  for (const auto &[Name, Loc] : Id)
+    Size += clang::getHeapMemoryUsage(Name);
+  return Size;
+}
+
+static size_t
+getStringsHeapMemoryUsage(const std::vector<std::string> &Strings) {
+  size_t Size = getBufferHeapMemoryUsage(Strings);
+  for (const std::string &S : Strings)
+    Size += clang::getHeapMemoryUsage(S);
+  return Size;
+}
+
+size_t Module::getHeapMemoryUsage() const {
+  size_t Size =
+      clang::getHeapMemoryUsage(Name) +
+      clang::getHeapMemoryUsage(PresumedModuleMapFile) +
+      getStringsHeapMemoryUsage(DirectoryDependencies) +
+      clang::getHeapMemoryUsage(UmbrellaAsWritten) +
+      clang::getHeapMemoryUsage(UmbrellaRelativeToRootModuleDirectory) +
+      clang::getHeapMemoryUsage(ExportAsModule) +
+      clang::getHeapMemoryUsage(APINotesFile) +
+      getBufferHeapMemoryUsage(SubModules) +
+      clang::getHeapMemoryUsage(SubModuleIndex) +
+      getStringsHeapMemoryUsage(TopHeaderNames) +
+      VisibleModulesCache.getMemorySize() +
+      getBufferHeapMemoryUsage(HeadersStorage) +
+      getBufferHeapMemoryUsage(UnresolvedHeaders) +
+      getBufferHeapMemoryUsage(MissingHeaders) +
+      getBufferHeapMemoryUsage(Requirements) +
+      getBufferHeapMemoryUsage(Imports) +
+      getBufferHeapMemoryUsage(AffectingClangModules) +
+      getBufferHeapMemoryUsage(Exports) +
+      getBufferHeapMemoryUsage(UnresolvedExports) +
+      getBufferHeapMemoryUsage(DirectUses) +
+      getBufferHeapMemoryUsage(UnresolvedDirectUses) +
+      getBufferHeapMemoryUsage(LinkLibraries) +
+      getStringsHeapMemoryUsage(ConfigMacros) +
+      getBufferHeapMemoryUsage(UnresolvedConflicts) +
+      getBufferHeapMemoryUsage(Conflicts);
+  // The module file name only exposes its contents, approximate the string.
+  if (ASTFileName && ASTFileName->str().size() >= sizeof(std::string))
+    Size += ASTFileName->str().size() + 1;
+  // Set vectors don't expose their storage, approximate it once they outgrow
+  // their small size: a vector of elements plus a set of roughly twice the
+  // size.
+  if (TopHeaders.size() > 2)
+    Size += TopHeaders.size() * sizeof(FileEntryRef) * 3;
+  if (UndeclaredUses.size() > 2)
+    Size += UndeclaredUses.size() * sizeof(const Module *) * 3;
+  for (const Header &H : HeadersStorage)
+    Size += clang::getHeapMemoryUsage(H.NameAsWritten) +
+            clang::getHeapMemoryUsage(H.PathRelativeToRootModuleDirectory);
+  for (const auto *Headers : {&UnresolvedHeaders, &MissingHeaders})
+    for (const UnresolvedHeaderDirective &H : *Headers)
+      Size += clang::getHeapMemoryUsage(H.FileName);
+  for (const Requirement &R : Requirements)
+    Size += clang::getHeapMemoryUsage(R.FeatureName);
+  for (const UnresolvedExportDecl &E : UnresolvedExports)
+    Size += clang::getHeapMemoryUsage(E.Id);
+  for (const ModuleId &Id : UnresolvedDirectUses)
+    Size += clang::getHeapMemoryUsage(Id);
+  for (const LinkLibrary &L : LinkLibraries)
+    Size += clang::getHeapMemoryUsage(L.Library);
+  for (const UnresolvedConflict &C : UnresolvedConflicts)
+    Size +=
+        clang::getHeapMemoryUsage(C.Id) + clang::getHeapMemoryUsage(C.Message);
+  for (const Conflict &C : Conflicts)
+    Size += clang::getHeapMemoryUsage(C.Message);
+  // Note: This intentionally doesn't call submodules(), which would load all
+  // submodules from an external source.
+  for (const ModuleRef &Submodule : SubModules)
+    if (const Module *M = Submodule.getExisting())
+      Size += M->getHeapMemoryUsage();
+  return Size;
 }
 
 std::string Module::getFullModuleName(bool AllowStringLiterals) const {
