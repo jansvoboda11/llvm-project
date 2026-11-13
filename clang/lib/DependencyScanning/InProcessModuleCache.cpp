@@ -9,6 +9,7 @@
 #include "clang/DependencyScanning/InProcessModuleCache.h"
 
 #include "clang/Basic/AtomicLineLogger.h"
+#include "clang/Basic/MemoryUsage.h"
 #include "clang/Serialization/InMemoryModuleCache.h"
 #include "clang/Serialization/ModuleCache.h"
 #include "llvm/Support/AdvisoryLock.h"
@@ -63,6 +64,24 @@ void ModuleCacheEntries::flush() {
                       /*ReadBack=*/false);
     }
   }
+}
+
+size_t ModuleCacheEntries::getTotalMemory() const {
+  size_t Size;
+  {
+    std::lock_guard<std::mutex> Lock(PendingMutex);
+    Size = getBufferHeapMemoryUsage(Pending);
+  }
+  std::lock_guard<std::mutex> Lock(Mutex);
+  Size += getHeapMemoryUsage(Map);
+  for (const auto &Entry : Map) {
+    Size += sizeof(ModuleCacheEntry);
+    std::lock_guard<std::mutex> EntryLock(Entry.second->Mutex);
+    if (const auto &Buffer = Entry.second->Buffer)
+      if (Buffer->getBufferKind() == llvm::MemoryBuffer::MemoryBuffer_Malloc)
+        Size += Buffer->getBufferSize();
+  }
+  return Size;
 }
 
 void ModuleCacheEntries::startFlushing(AtomicLineLogger &Logger) {

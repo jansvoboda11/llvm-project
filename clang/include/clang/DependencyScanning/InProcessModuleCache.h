@@ -57,7 +57,7 @@ using ModuleCacheMapEntry =
     llvm::StringMapEntry<std::unique_ptr<ModuleCacheEntry>>;
 
 struct ModuleCacheEntries {
-  std::mutex Mutex;
+  mutable std::mutex Mutex;
   llvm::StringMap<std::unique_ptr<ModuleCacheEntry>> Map;
 
   bool ValidateAgainstInvalidatedPaths = false;
@@ -82,6 +82,10 @@ struct ModuleCacheEntries {
   /// Hands \p MapEntry, which was just written, to the background thread.
   void addPending(ModuleCacheMapEntry &MapEntry);
 
+  /// Returns the total memory allocated by the entries, including PCMs kept in
+  /// memory, but not memory-mapped ones.
+  size_t getTotalMemory() const;
+
 private:
   /// The body of the background thread, see \c startFlushing().
   void flushInBackground(AtomicLineLogger &Logger);
@@ -91,7 +95,7 @@ private:
 
   /// Entries waiting to be flushed by the background thread. These point into
   /// \c Map, whose entries have stable addresses.
-  std::mutex PendingMutex;
+  mutable std::mutex PendingMutex;
   std::vector<ModuleCacheMapEntry *> Pending;
   /// Notifies the background thread about new pending entries or stopping.
   std::condition_variable PendingCondVar;

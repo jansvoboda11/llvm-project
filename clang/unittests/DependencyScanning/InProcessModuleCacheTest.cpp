@@ -167,3 +167,43 @@ TEST(InProcessModuleCache, FlushInBackground) {
 
   llvm::sys::fs::remove_directories(Dir);
 }
+
+TEST(InProcessModuleCache, TotalMemoryIncludesInMemoryPCMs) {
+  llvm::SmallString<256> Dir;
+  ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory("cache", Dir));
+  llvm::SmallString<256> Path(Dir);
+  llvm::sys::path::append(Path, "M.pcm");
+  // Large enough for the buffer to be memory-mapped when flushed.
+  std::string Contents(1024 * 1024, 'm');
+
+  auto WritePCM = [&](ModuleCacheEntries &Entries, AtomicLineLogger &Logger) {
+    std::shared_ptr<ModuleCache> ModCache =
+        makeInProcessModuleCache(Entries, Logger);
+    off_t Size;
+    time_t ModTime;
+    return ModCache
+        ->write(Path, llvm::MemoryBuffer::getMemBufferCopy(Contents, Path),
+                Size, ModTime)
+        .getError();
+  };
+
+  // Without flushing, the PCM is kept on the heap.
+  {
+    AtomicLineLogger Logger;
+    ModuleCacheEntries Entries;
+    ASSERT_EQ(WritePCM(Entries, Logger), std::error_code{});
+    EXPECT_GE(Entries.getTotalMemory(), Contents.size());
+  }
+
+  // Once flushed, the PCM is memory-mapped instead.
+  {
+    AtomicLineLogger Logger;
+    ModuleCacheEntries Entries;
+    Entries.startFlushing(Logger);
+    ASSERT_EQ(WritePCM(Entries, Logger), std::error_code{});
+    Entries.stopFlushing();
+    EXPECT_LT(Entries.getTotalMemory(), Contents.size());
+  }
+
+  llvm::sys::fs::remove_directories(Dir);
+}
