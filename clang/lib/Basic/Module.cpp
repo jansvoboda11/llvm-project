@@ -141,6 +141,22 @@ SmallVector<Module::UnresolvedConflict, 0> Module::takeUnresolvedConflicts() {
 
 void Module::clearUnresolvedConflicts() { (void)takeUnresolvedConflicts(); }
 
+Module::TopLevelMembers &Module::getOrCreateTopLevelOnly() {
+  if (!TopLevelOnly)
+    TopLevelOnly = std::make_unique<TopLevelMembers>();
+  return *TopLevelOnly;
+}
+
+void Module::setPresumedModuleMapFile(StringRef File) {
+  if (File.empty() && !TopLevelOnly)
+    return;
+  getOrCreateTopLevelOnly().PresumedModuleMapFile = File.str();
+}
+
+void Module::setSignature(ASTFileSignature NewSignature) {
+  getTopLevelModule()->getOrCreateTopLevelOnly().Signature = NewSignature;
+}
+
 Module::RareMembers &Module::getOrCreateRare() const {
   if (!Rare)
     Rare = std::make_unique<RareMembers>();
@@ -444,8 +460,8 @@ static bool coversPath(StringRef Ancestor, StringRef Path) {
 }
 
 void Module::addDirectoryDependency(StringRef Path) {
-  Module *TopLevel = getTopLevelModule();
-  std::vector<std::string> &Deps = TopLevel->DirectoryDependencies;
+  std::vector<std::string> &Deps =
+      getTopLevelModule()->getOrCreateTopLevelOnly().DirectoryDependencies;
   // These are recursive dependencies, so an entry under one already recorded
   // adds nothing. Submodules contribute to the same list, and their umbrellas
   // often nest.
