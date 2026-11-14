@@ -432,10 +432,10 @@ TEST(DependencyScanningWorkerFilesystem, DirectiveTokens) {
     NextToken = D.Tokens.end();
     ASSERT_EQ(D.Tokens.size(), Expected.Tokens.size());
     for (auto [T, ExpectedT] : llvm::zip_equal(D.Tokens, Expected.Tokens)) {
-      EXPECT_EQ(T.Offset, ExpectedT.Offset);
-      EXPECT_EQ(T.Length, ExpectedT.Length);
-      EXPECT_EQ(T.Kind, ExpectedT.Kind);
-      EXPECT_EQ(T.Flags, ExpectedT.Flags);
+      EXPECT_EQ(T.getOffset(), ExpectedT.getOffset());
+      EXPECT_EQ(T.getLength(), ExpectedT.getLength());
+      EXPECT_EQ(T.getKind(), ExpectedT.getKind());
+      EXPECT_EQ(T.getFlags(), ExpectedT.getFlags());
     }
   }
   EXPECT_EQ(Directives->back().Kind, pp_eof);
