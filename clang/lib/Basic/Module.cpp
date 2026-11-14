@@ -60,6 +60,87 @@ Module::Module(ModuleConstructorTag, StringRef Name,
 
 Module::~Module() = default;
 
+Module::UnresolvedDirectives &Module::getOrCreateUnresolved() {
+  if (!Unresolved)
+    Unresolved = std::make_unique<UnresolvedDirectives>();
+  return *Unresolved;
+}
+
+void Module::releaseUnresolvedIfEmpty() {
+  if (Unresolved && Unresolved->empty())
+    Unresolved.reset();
+}
+
+void Module::addUnresolvedHeader(UnresolvedHeaderDirective Header) {
+  getOrCreateUnresolved().Headers.push_back(std::move(Header));
+}
+
+SmallVector<Module::UnresolvedHeaderDirective, 0>
+Module::takeUnresolvedHeaders() {
+  if (!Unresolved)
+    return {};
+  auto Headers = std::move(Unresolved->Headers);
+  Unresolved->Headers.clear();
+  releaseUnresolvedIfEmpty();
+  return Headers;
+}
+
+void Module::addMissingHeaders(ArrayRef<UnresolvedHeaderDirective> Headers) {
+  if (Headers.empty())
+    return;
+  llvm::append_range(getOrCreateUnresolved().MissingHeaders, Headers);
+}
+
+void Module::clearMissingHeaders() {
+  if (!Unresolved)
+    return;
+  Unresolved->MissingHeaders.clear();
+  releaseUnresolvedIfEmpty();
+}
+
+void Module::addUnresolvedExport(UnresolvedExportDecl Export) {
+  getOrCreateUnresolved().Exports.push_back(std::move(Export));
+}
+
+SmallVector<Module::UnresolvedExportDecl, 1> Module::takeUnresolvedExports() {
+  if (!Unresolved)
+    return {};
+  auto Exports = std::move(Unresolved->Exports);
+  Unresolved->Exports.clear();
+  releaseUnresolvedIfEmpty();
+  return Exports;
+}
+
+void Module::clearUnresolvedExports() { (void)takeUnresolvedExports(); }
+
+void Module::addUnresolvedDirectUse(ModuleId Use) {
+  getOrCreateUnresolved().DirectUses.push_back(std::move(Use));
+}
+
+SmallVector<ModuleId, 0> Module::takeUnresolvedDirectUses() {
+  if (!Unresolved)
+    return {};
+  auto Uses = std::move(Unresolved->DirectUses);
+  Unresolved->DirectUses.clear();
+  releaseUnresolvedIfEmpty();
+  return Uses;
+}
+
+void Module::addUnresolvedConflict(UnresolvedConflict Conflict) {
+  getOrCreateUnresolved().Conflicts.push_back(std::move(Conflict));
+}
+
+SmallVector<Module::UnresolvedConflict, 0> Module::takeUnresolvedConflicts() {
+  if (!Unresolved)
+    return {};
+  auto Conflicts = std::move(Unresolved->Conflicts);
+  Unresolved->Conflicts.clear();
+  releaseUnresolvedIfEmpty();
+  return Conflicts;
+}
+
+void Module::clearUnresolvedConflicts() { (void)takeUnresolvedConflicts(); }
+
 static bool isPlatformEnvironment(const TargetInfo &Target, StringRef Feature) {
   StringRef Platform = Target.getPlatformName();
   StringRef Env = Target.getTriple().getEnvironmentName();
@@ -184,8 +265,8 @@ bool Module::isAvailable(const LangOptions &LangOpts, const TargetInfo &Target,
   // FIXME: All missing headers are listed on the top-level module. Should we
   // just look there?
   for (const Module *Current = this; Current; Current = Current->Parent) {
-    if (!Current->MissingHeaders.empty()) {
-      MissingHeader = Current->MissingHeaders.front();
+    if (!Current->getMissingHeaders().empty()) {
+      MissingHeader = Current->getMissingHeaders().front();
       return false;
     }
   }
@@ -552,8 +633,8 @@ void Module::print(raw_ostream &OS, unsigned Indent, bool Dump) const {
          << " mtime " << H.Entry.getModificationTime() << " }\n";
     }
   }
-  for (auto *Unresolved : {&UnresolvedHeaders, &MissingHeaders}) {
-    for (auto &U : *Unresolved) {
+  for (auto Unresolved : {getUnresolvedHeaders(), getMissingHeaders()}) {
+    for (auto &U : Unresolved) {
       OS.indent(Indent + 2);
       OS << Kinds[U.Kind].Prefix << "header \"";
       OS.write_escaped(U.FileName);
@@ -596,12 +677,12 @@ void Module::print(raw_ostream &OS, unsigned Indent, bool Dump) const {
     OS << "\n";
   }
 
-  for (unsigned I = 0, N = UnresolvedExports.size(); I != N; ++I) {
+  for (const UnresolvedExportDecl &UE : getUnresolvedExports()) {
     OS.indent(Indent + 2);
     OS << "export ";
-    printModuleId(OS, UnresolvedExports[I].Id);
-    if (UnresolvedExports[I].Wildcard)
-      OS << (UnresolvedExports[I].Id.empty() ? "*" : ".*");
+    printModuleId(OS, UE.Id);
+    if (UE.Wildcard)
+      OS << (UE.Id.empty() ? "*" : ".*");
     OS << "\n";
   }
 
@@ -619,10 +700,10 @@ void Module::print(raw_ostream &OS, unsigned Indent, bool Dump) const {
     OS << "\n";
   }
 
-  for (unsigned I = 0, N = UnresolvedDirectUses.size(); I != N; ++I) {
+  for (const ModuleId &UDU : getUnresolvedDirectUses()) {
     OS.indent(Indent + 2);
     OS << "use ";
-    printModuleId(OS, UnresolvedDirectUses[I]);
+    printModuleId(OS, UDU);
     OS << "\n";
   }
 
@@ -636,12 +717,12 @@ void Module::print(raw_ostream &OS, unsigned Indent, bool Dump) const {
     OS << "\"";
   }
 
-  for (unsigned I = 0, N = UnresolvedConflicts.size(); I != N; ++I) {
+  for (const UnresolvedConflict &UC : getUnresolvedConflicts()) {
     OS.indent(Indent + 2);
     OS << "conflict ";
-    printModuleId(OS, UnresolvedConflicts[I].Id);
+    printModuleId(OS, UC.Id);
     OS << ", \"";
-    OS.write_escaped(UnresolvedConflicts[I].Message);
+    OS.write_escaped(UC.Message);
     OS << "\"\n";
   }
 

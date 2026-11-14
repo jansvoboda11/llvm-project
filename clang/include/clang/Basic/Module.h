@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <ctime>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -535,14 +536,6 @@ public:
     std::optional<time_t> ModTime;
   };
 
-  /// Headers that are mentioned in the module map file but that we have not
-  /// yet attempted to resolve to a file on the file system.
-  SmallVector<UnresolvedHeaderDirective, 1> UnresolvedHeaders;
-
-  /// Headers that are mentioned in the module map file but could not be
-  /// found on the file system.
-  SmallVector<UnresolvedHeaderDirective, 1> MissingHeaders;
-
   struct Requirement {
     std::string FeatureName;
     bool RequiredState;
@@ -688,14 +681,8 @@ public:
     bool Wildcard;
   };
 
-  /// The set of export declarations that have yet to be resolved.
-  SmallVector<UnresolvedExportDecl, 2> UnresolvedExports;
-
   /// The directly used modules.
   SmallVector<Module *, 2> DirectUses;
-
-  /// The set of use declarations that have yet to be resolved.
-  SmallVector<ModuleId, 2> UnresolvedDirectUses;
 
   /// When \c NoUndeclaredIncludes is true, the set of modules this module tried
   /// to import but didn't because they are not direct uses.
@@ -739,10 +726,6 @@ public:
     std::string Message;
   };
 
-  /// The list of conflicts for which the module-id has not yet been
-  /// resolved.
-  std::vector<UnresolvedConflict> UnresolvedConflicts;
-
   /// A conflict between two modules.
   struct Conflict {
     /// The module that this module conflicts with.
@@ -754,6 +737,97 @@ public:
 
   /// The list of conflicts.
   std::vector<Conflict> Conflicts;
+
+private:
+  /// Module map directives that have not been resolved (yet), plus headers
+  /// that could not be found.
+  ///
+  /// These can only be non-empty for modules defined by a parsed module map
+  /// (most of the time only the unresolved exports are), so they're kept out
+  /// of line to keep \c Module small.
+  struct UnresolvedDirectives {
+    /// Headers that are mentioned in the module map file but that we have not
+    /// yet attempted to resolve to a file on the file system.
+    SmallVector<UnresolvedHeaderDirective, 0> Headers;
+
+    /// Headers that are mentioned in the module map file but could not be
+    /// found on the file system.
+    SmallVector<UnresolvedHeaderDirective, 0> MissingHeaders;
+
+    /// The set of export declarations that have yet to be resolved.
+    SmallVector<UnresolvedExportDecl, 1> Exports;
+
+    /// The set of use declarations that have yet to be resolved.
+    SmallVector<ModuleId, 0> DirectUses;
+
+    /// The list of conflicts for which the module-id has not yet been
+    /// resolved.
+    SmallVector<UnresolvedConflict, 0> Conflicts;
+
+    bool empty() const {
+      return Headers.empty() && MissingHeaders.empty() && Exports.empty() &&
+             DirectUses.empty() && Conflicts.empty();
+    }
+  };
+
+  /// Lazily allocated; null if all of the unresolved directives are empty.
+  std::unique_ptr<UnresolvedDirectives> Unresolved;
+
+  UnresolvedDirectives &getOrCreateUnresolved();
+
+  /// Frees \c Unresolved if it no longer holds anything.
+  void releaseUnresolvedIfEmpty();
+
+public:
+  /// Headers that are mentioned in the module map file but that we have not
+  /// yet attempted to resolve to a file on the file system.
+  ArrayRef<UnresolvedHeaderDirective> getUnresolvedHeaders() const {
+    if (!Unresolved)
+      return {};
+    return Unresolved->Headers;
+  }
+  void addUnresolvedHeader(UnresolvedHeaderDirective Header);
+  SmallVector<UnresolvedHeaderDirective, 0> takeUnresolvedHeaders();
+
+  /// Headers that are mentioned in the module map file but could not be
+  /// found on the file system.
+  ArrayRef<UnresolvedHeaderDirective> getMissingHeaders() const {
+    if (!Unresolved)
+      return {};
+    return Unresolved->MissingHeaders;
+  }
+  void addMissingHeaders(ArrayRef<UnresolvedHeaderDirective> Headers);
+  void clearMissingHeaders();
+
+  /// The set of export declarations that have yet to be resolved.
+  ArrayRef<UnresolvedExportDecl> getUnresolvedExports() const {
+    if (!Unresolved)
+      return {};
+    return Unresolved->Exports;
+  }
+  void addUnresolvedExport(UnresolvedExportDecl Export);
+  SmallVector<UnresolvedExportDecl, 1> takeUnresolvedExports();
+  void clearUnresolvedExports();
+
+  /// The set of use declarations that have yet to be resolved.
+  ArrayRef<ModuleId> getUnresolvedDirectUses() const {
+    if (!Unresolved)
+      return {};
+    return Unresolved->DirectUses;
+  }
+  void addUnresolvedDirectUse(ModuleId Use);
+  SmallVector<ModuleId, 0> takeUnresolvedDirectUses();
+
+  /// The list of conflicts for which the module-id has not yet been
+  /// resolved.
+  ArrayRef<UnresolvedConflict> getUnresolvedConflicts() const {
+    if (!Unresolved)
+      return {};
+    return Unresolved->Conflicts;
+  }
+  void addUnresolvedConflict(UnresolvedConflict Conflict);
+  SmallVector<UnresolvedConflict, 0> takeUnresolvedConflicts();
+  void clearUnresolvedConflicts();
 
   /// Construct a new module or submodule.
   Module(ModuleConstructorTag, StringRef Name, SourceLocation DefinitionLoc,
