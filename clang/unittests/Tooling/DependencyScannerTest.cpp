@@ -26,6 +26,7 @@
 #include "llvm/Testing/Support/Error.h"
 #include "gtest/gtest.h"
 #include <algorithm>
+#include <map>
 #include <string>
 
 using namespace clang;
@@ -453,6 +454,141 @@ TEST(DependencyScanner, InvalidatedPathAfterModuleBuilt) {
   Write("include/dir/b.h", "");
   Service.addInvalidatedPath(Path("include/dir"));
   EXPECT_EQ(ScanModuleFileDeps(), Expected);
+
+  llvm::sys::fs::remove_directories(Root);
+}
+
+TEST(ModuleDepsCache, Basic) {
+  ModuleDepsCache Cache;
+  const void *Ctx1 = Cache.intern("ctx1");
+  EXPECT_EQ(Cache.intern("ctx1"), Ctx1);
+  EXPECT_NE(Cache.intern("ctx2"), Ctx1);
+
+  EXPECT_EQ(Cache.lookup("key"), nullptr);
+  ModuleDepsCache::Entry E;
+  E.ContextHash = "hash1";
+  const ModuleDepsCache::Entry &Inserted = Cache.insert("key", E);
+  EXPECT_EQ(Cache.lookup("key"), &Inserted);
+  EXPECT_EQ(Inserted.ContextHash, "hash1");
+
+  // A racing insertion keeps the first entry.
+  E.ContextHash = "hash2";
+  EXPECT_EQ(&Cache.insert("key", E), &Inserted);
+  EXPECT_EQ(Inserted.ContextHash, "hash1");
+  EXPECT_EQ(Cache.size(), 1u);
+}
+
+// The module dependency information reused from other scans must match what
+// the scan would compute by itself.
+TEST(DependencyScanner, ModuleDepsCache) {
+  SmallString<128> Root;
+  ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory("module-deps-cache", Root));
+  auto Path = [&](StringRef Rel) {
+    SmallString<128> P(Root);
+    llvm::sys::path::append(P, Rel);
+    llvm::sys::path::native(P);
+    return std::string(P);
+  };
+  auto Write = [&](StringRef Rel, StringRef Contents) {
+    ASSERT_FALSE(llvm::sys::fs::create_directories(
+        llvm::sys::path::parent_path(Path(Rel))));
+    std::error_code EC;
+    llvm::raw_fd_ostream OS(Path(Rel), EC);
+    ASSERT_FALSE(EC);
+    OS << Contents;
+  };
+  Write("include/module.modulemap", "module A { header \"A.h\" }\n"
+                                    "module B { header \"B.h\" }\n");
+  Write("include/A.h", "#include \"B.h\"\n");
+  Write("include/B.h", "");
+  Write("tu.c", "#include \"A.h\"\n");
+
+  auto CommandLine = [&](ArrayRef<std::string> Extra) {
+    std::vector<std::string> Args = {"clang", "-fmodules",
+                                     "-fmodules-cache-path=" + Path("cache"),
+                                     "-I" + Path("include")};
+    llvm::append_range(Args, Extra);
+    llvm::append_range(Args, ArrayRef<std::string>{"-c", "tu.c", "-o", "tu.o"});
+    return Args;
+  };
+
+  struct ModuleResult {
+    ModuleID ID;
+    std::vector<std::string> BuildArguments;
+    std::vector<std::string> FileDeps;
+    std::vector<std::string> ModuleMapFileDeps;
+    std::vector<ModuleID> ClangModuleDeps;
+    bool IsInStableDirectories;
+
+    bool operator==(const ModuleResult &Other) const {
+      return ID == Other.ID && BuildArguments == Other.BuildArguments &&
+             FileDeps == Other.FileDeps &&
+             ModuleMapFileDeps == Other.ModuleMapFileDeps &&
+             ClangModuleDeps == Other.ClangModuleDeps &&
+             IsInStableDirectories == Other.IsInStableDirectories;
+    }
+  };
+  using ScanResult = std::map<std::string, ModuleResult>;
+  auto Scan = [&](DependencyScanningService &Service,
+                  ArrayRef<std::string> Extra,
+                  StringRef OutputDir) -> ScanResult {
+    DependencyScanningTool ScanTool(Service);
+    TextDiagnosticBuffer DiagConsumer;
+    auto Result = ScanTool.getTranslationUnitDependencies(
+        CommandLine(Extra), Root, DiagConsumer, {},
+        [&](const ModuleDeps &MD, ModuleOutputKind) {
+          return Path(OutputDir) + "/" + MD.ID.ModuleName + "-" +
+                 MD.ID.ContextHash + ".pcm";
+        });
+    if (!Result)
+      return {};
+    ScanResult Modules;
+    for (const ModuleDeps &MD : Result->ModuleGraph) {
+      ModuleResult &R = Modules[MD.ID.ModuleName];
+      R.ID = MD.ID;
+      R.BuildArguments = MD.getBuildArguments();
+      MD.forEachFileDep([&](StringRef F) { R.FileDeps.push_back(F.str()); });
+      R.ModuleMapFileDeps = MD.ModuleMapFileDeps;
+      R.ClangModuleDeps = MD.ClangModuleDeps;
+      R.IsInStableDirectories = MD.IsInStableDirectories;
+    }
+    return Modules;
+  };
+
+  DependencyScanningServiceOptions UncachedOpts;
+  UncachedOpts.CacheModuleDeps = false;
+  DependencyScanningService UncachedService(std::move(UncachedOpts));
+  DependencyScanningService Service{DependencyScanningServiceOptions()};
+  ModuleDepsCache &Cache = Service.getModuleDepsCache();
+
+  ScanResult Expected = Scan(UncachedService, {}, "out1");
+  ASSERT_EQ(Expected.size(), 2u);
+  EXPECT_EQ(UncachedService.getModuleDepsCache().size(), 0u);
+
+  // The first scan populates the cache, the second one reuses it.
+  EXPECT_EQ(Scan(Service, {}, "out1"), Expected);
+  EXPECT_EQ(Cache.size(), 2u);
+  EXPECT_EQ(Scan(Service, {}, "out1"), Expected);
+  EXPECT_EQ(Cache.size(), 2u);
+
+  // A different output path of B changes the command line and the context
+  // hash of A, but only the output path of B.
+  ScanResult Out2 = Scan(Service, {}, "out2");
+  EXPECT_EQ(Cache.size(), 3u);
+  EXPECT_EQ(Out2, Scan(UncachedService, {}, "out2"));
+  EXPECT_TRUE(Out2["B"].ID == Expected["B"].ID);
+  EXPECT_FALSE(Out2["A"].ID == Expected["A"].ID);
+
+  // A different invocation for the same module files changes everything.
+  ScanResult Wall = Scan(Service, {"-Wall"}, "out1");
+  EXPECT_EQ(Cache.size(), 5u);
+  EXPECT_EQ(Wall, Scan(UncachedService, {"-Wall"}, "out1"));
+  EXPECT_FALSE(Wall["A"].ID == Expected["A"].ID);
+  EXPECT_FALSE(Wall["B"].ID == Expected["B"].ID);
+
+  // Previous entries are still reused.
+  EXPECT_EQ(Scan(Service, {}, "out1"), Expected);
+  EXPECT_EQ(Cache.size(), 5u);
 
   llvm::sys::fs::remove_directories(Root);
 }

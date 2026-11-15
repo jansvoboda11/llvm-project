@@ -109,6 +109,10 @@ public:
     return LookupModuleOutput(MD, Kind);
   }
 
+  /// Subclasses overriding \c finalizeModuleInvocation() need to override
+  /// this as well, unless they meet its requirements.
+  bool canReuseModuleDeps() const override { return true; }
+
 protected:
   LookupModuleOutputCallback LookupModuleOutput;
 };

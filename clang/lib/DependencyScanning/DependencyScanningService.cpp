@@ -163,3 +163,30 @@ void AsyncModuleCompilePool::work() {
     slotFreed(Lock);
   }
 }
+
+const void *ModuleDepsCache::intern(StringRef String) {
+  {
+    std::shared_lock<std::shared_mutex> Lock(Mutex);
+    auto It = Strings.find(String);
+    if (It != Strings.end())
+      return &*It;
+  }
+  std::unique_lock<std::shared_mutex> Lock(Mutex);
+  return &*Strings.insert(String).first;
+}
+
+const ModuleDepsCache::Entry *ModuleDepsCache::lookup(StringRef Key) const {
+  std::shared_lock<std::shared_mutex> Lock(Mutex);
+  auto It = Entries.find(Key);
+  return It != Entries.end() ? &It->second : nullptr;
+}
+
+const ModuleDepsCache::Entry &ModuleDepsCache::insert(StringRef Key, Entry E) {
+  std::unique_lock<std::shared_mutex> Lock(Mutex);
+  return Entries.try_emplace(Key, std::move(E)).first->second;
+}
+
+size_t ModuleDepsCache::size() const {
+  std::shared_lock<std::shared_mutex> Lock(Mutex);
+  return Entries.size();
+}

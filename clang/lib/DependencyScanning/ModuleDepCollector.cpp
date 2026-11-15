@@ -521,14 +521,11 @@ static std::string getModuleContextHash(const ModuleDeps &MD,
   return toString(llvm::APInt(sizeof(Words) * 8, Words), 36, /*Signed=*/false);
 }
 
-void ModuleDepCollector::associateWithContextHash(
-    const CowCompilerInvocation &CI, ModuleDeps &Deps) {
-  Deps.ID.ContextHash =
-      getModuleContextHash(Deps, CI, Service.getOpts().EagerLoadModules,
-                           ScanInstance.getVirtualFileSystem());
-  bool Inserted = ModuleDepsByID.insert({Deps.ID, &Deps}).second;
-  (void)Inserted;
-  assert(Inserted && "duplicate module mapping");
+std::string
+ModuleDepCollector::computeContextHash(const CowCompilerInvocation &CI,
+                                       const ModuleDeps &Deps) {
+  return getModuleContextHash(Deps, CI, Service.getOpts().EagerLoadModules,
+                              ScanInstance.getVirtualFileSystem());
 }
 
 /// Callback that records textual includes and direct modular includes/imports
@@ -786,6 +783,69 @@ ModuleDepCollector::handleTopLevelModule(serialization::ModuleFile *MF) {
 
   addAllModuleDeps(*MF, MD);
 
+  MD.DirectoryDeps = MF->DirectoryDependencies;
+
+  // Reuse the expensive parts from another translation unit, if possible.
+  SmallString<512> CacheKey;
+  bool Cacheable = getCacheKey(*MF, MD, CurrentModuleMapEntry, CacheKey);
+  const ModuleDepsCache::Entry *CacheEntry =
+      Cacheable ? Service.getModuleDepsCache().lookup(CacheKey) : nullptr;
+
+  auto ComputeInvocation = [&]() -> CowCompilerInvocation {
+    if (!CacheEntry) {
+      ModuleDepsCache::Entry Entry;
+      CowCompilerInvocation CI =
+          computeCachedModuleDeps(*MF, MD, CurrentModuleMapEntry, Entry);
+      if (Cacheable)
+        CacheEntry =
+            &Service.getModuleDepsCache().insert(CacheKey, std::move(Entry));
+      return CI;
+    }
+
+#ifdef EXPENSIVE_CHECKS
+    {
+      ModuleDeps Copy = MD;
+      ModuleDepsCache::Entry Entry;
+      (void)computeCachedModuleDeps(*MF, Copy, CurrentModuleMapEntry, Entry);
+      if (!(Entry == *CacheEntry))
+        llvm::report_fatal_error(
+            llvm::Twine("inconsistent module dependency cache entry for '") +
+            MD.ID.ModuleName + "'");
+    }
+#endif
+    MD.ModuleMapFileDeps = CacheEntry->ModuleMapFileDeps;
+    bool IgnoreCWD;
+    CowCompilerInvocation CI =
+        getModuleInvocation(*MF, MD, CacheEntry, IgnoreCWD);
+    // FIXME: Propagate errors up.
+    (void)MDC.Controller.finalizeModuleInvocation(MDC.ScanInstance, CI, MD);
+    MD.IsInStableDirectories = CacheEntry->IsInStableDirectories;
+    MD.IgnoreCWD = CacheEntry->IgnoreCWD;
+    MD.ID.ContextHash = CacheEntry->ContextHash;
+    return CI;
+  };
+  CowCompilerInvocation CI = ComputeInvocation();
+  MDC.CacheEntries[MF] = CacheEntry;
+
+  bool Inserted = MDC.ModuleDepsByID.insert({MD.ID, &MD}).second;
+  (void)Inserted;
+  assert(Inserted && "duplicate module mapping");
+
+  // Finish the compiler invocation. Requires dependencies and the context hash.
+  MDC.addOutputPaths(CI, MD);
+
+  MD.BuildInfo = std::move(CI);
+
+  MDC.ModularDeps.insert({MF, std::move(OwnedMD)});
+
+  return MD.ID;
+}
+
+CowCompilerInvocation ModuleDepCollector::computeCachedModuleDeps(
+    serialization::ModuleFile &MF, ModuleDeps &MD,
+    OptionalFileEntryRef CurrentModuleMapEntry, ModuleDepsCache::Entry &Entry) {
+  auto &MDC = *this;
+
   // Capture module map file dependencies.
   llvm::SmallDenseSet<const FileEntry *, 16> SeenModuleMapFiles;
   MDC.collectModuleMapFiles(MD.ModuleMapFileDeps, SeenModuleMapFiles,
@@ -794,11 +854,11 @@ ModuleDepCollector::handleTopLevelModule(serialization::ModuleFile *MF) {
   SmallString<0> PathBuf;
   PathBuf.reserve(256);
   MDC.ScanInstance.getASTReader()->visitInputFileInfos(
-      *MF, /*IncludeSystem=*/true,
+      MF, /*IncludeSystem=*/true,
       [&](const serialization::InputFileInfo &IFI, bool IsSystem) {
         if (MD.IsInStableDirectories) {
           auto FullFilePath = ASTReader::ResolveImportedPath(
-              PathBuf, IFI.UnresolvedImportedFilename, MF->BaseDirectory);
+              PathBuf, IFI.UnresolvedImportedFilename, MF.BaseDirectory);
           MD.IsInStableDirectories =
               isPathInStableDir(MDC.StableDirs, *FullFilePath);
         }
@@ -809,7 +869,7 @@ ModuleDepCollector::handleTopLevelModule(serialization::ModuleFile *MF) {
           return;
         auto ResolvedFilenameAsRequested = ASTReader::ResolveImportedPath(
             PathBuf, IFI.UnresolvedImportedFilenameAsRequested,
-            MF->BaseDirectory);
+            MF.BaseDirectory);
 
         auto ModuleMapEntry =
             MDC.ScanInstance.getFileManager().getOptionalFileRef(
@@ -833,37 +893,9 @@ ModuleDepCollector::handleTopLevelModule(serialization::ModuleFile *MF) {
                          /*Report=*/true);
       });
 
-  MD.DirectoryDeps = MF->DirectoryDependencies;
-
-  bool IgnoreCWD = false;
+  bool IgnoreCWD;
   CowCompilerInvocation CI =
-      MDC.getInvocationAdjustedForModuleBuildWithoutOutputs(
-          MD, [&](CowCompilerInvocation &BuildInvocation) {
-            if (any(MDC.Service.getOpts().OptimizeArgs &
-                    (ScanningOptimizations::HeaderSearch |
-                     ScanningOptimizations::VFS)))
-              optimizeHeaderSearchOpts(BuildInvocation.getMutHeaderSearchOpts(),
-                                       *MDC.ScanInstance.getASTReader(), *MF,
-                                       MDC.PrebuiltModulesASTMap,
-                                       MDC.Service.getOpts().OptimizeArgs);
-
-            if (any(MDC.Service.getOpts().OptimizeArgs &
-                    ScanningOptimizations::SystemWarnings))
-              optimizeDiagnosticOpts(
-                  BuildInvocation.getMutDiagnosticOpts(),
-                  BuildInvocation.getFrontendOpts().IsSystemModule);
-
-            IgnoreCWD = any(MDC.Service.getOpts().OptimizeArgs &
-                            ScanningOptimizations::IgnoreCWD) &&
-                        isSafeToIgnoreCWD(BuildInvocation);
-            if (IgnoreCWD) {
-              llvm::ErrorOr<std::string> CWD =
-                  MDC.ScanInstance.getVirtualFileSystem()
-                      .getCurrentWorkingDirectory();
-              if (CWD)
-                optimizeCWD(BuildInvocation, *CWD);
-            }
-          });
+      getModuleInvocation(MF, MD, /*Cached=*/nullptr, IgnoreCWD);
 
   // FIXME: Propagate errors up.
   (void)MDC.Controller.finalizeModuleInvocation(MDC.ScanInstance, CI, MD);
@@ -875,16 +907,141 @@ ModuleDepCollector::handleTopLevelModule(serialization::ModuleFile *MF) {
         areOptionsInStableDir(MDC.StableDirs, CI.getHeaderSearchOpts());
 
   MD.IgnoreCWD = IgnoreCWD;
-  MDC.associateWithContextHash(CI, MD);
+  MD.ID.ContextHash = MDC.computeContextHash(CI, MD);
 
-  // Finish the compiler invocation. Requires dependencies and the context hash.
-  MDC.addOutputPaths(CI, MD);
+  Entry = {MD.ID.ContextHash, MD.ModuleMapFileDeps, MD.IsInStableDirectories,
+           MD.IgnoreCWD};
+  return CI;
+}
 
-  MD.BuildInfo = std::move(CI);
+CowCompilerInvocation ModuleDepCollector::getModuleInvocation(
+    serialization::ModuleFile &MF, const ModuleDeps &MD,
+    const ModuleDepsCache::Entry *Cached, bool &IgnoreCWD) {
+  auto &MDC = *this;
+  return MDC.getInvocationAdjustedForModuleBuildWithoutOutputs(
+      MD, [&](CowCompilerInvocation &BuildInvocation) {
+        if (any(MDC.Service.getOpts().OptimizeArgs &
+                (ScanningOptimizations::HeaderSearch |
+                 ScanningOptimizations::VFS)))
+          optimizeHeaderSearchOpts(BuildInvocation.getMutHeaderSearchOpts(),
+                                   *MDC.ScanInstance.getASTReader(), MF,
+                                   MDC.PrebuiltModulesASTMap,
+                                   MDC.Service.getOpts().OptimizeArgs);
 
-  MDC.ModularDeps.insert({MF, std::move(OwnedMD)});
+        if (any(MDC.Service.getOpts().OptimizeArgs &
+                ScanningOptimizations::SystemWarnings))
+          optimizeDiagnosticOpts(
+              BuildInvocation.getMutDiagnosticOpts(),
+              BuildInvocation.getFrontendOpts().IsSystemModule);
 
-  return MD.ID;
+        IgnoreCWD = Cached ? Cached->IgnoreCWD
+                           : any(MDC.Service.getOpts().OptimizeArgs &
+                                 ScanningOptimizations::IgnoreCWD) &&
+                                 isSafeToIgnoreCWD(BuildInvocation);
+        if (IgnoreCWD) {
+          llvm::ErrorOr<std::string> CWD =
+              MDC.ScanInstance.getVirtualFileSystem()
+                  .getCurrentWorkingDirectory();
+          if (CWD)
+            optimizeCWD(BuildInvocation, *CWD);
+        }
+      });
+}
+
+const void *ModuleDepCollector::getCacheContext() {
+  if (CacheContext)
+    return *CacheContext;
+  CacheContext = nullptr;
+  if (!Service.getOpts().CacheModuleDeps || !Controller.canReuseModuleDeps())
+    return nullptr;
+
+  // Describe everything per translation unit that the cached computations
+  // depend on, other than the module file and the module dependencies, which
+  // are in the per-module key. Module invocations only differ from the common
+  // invocation in module-specific options, so its command line describes them.
+  SmallString<0> Description;
+  Description.reserve(8192);
+  auto AddString = [&](StringRef S) {
+    Description += std::to_string(S.size());
+    Description.push_back(':');
+    Description += S;
+  };
+  llvm::ErrorOr<std::string> CWD =
+      ScanInstance.getVirtualFileSystem().getCurrentWorkingDirectory();
+  AddString(CWD ? "cwd" : "no-cwd");
+  AddString(CWD ? *CWD : "");
+  AddString(ScanInstance.getFileSystemOpts().WorkingDir);
+  AddString(std::to_string(StableDirs.size()));
+  for (StringRef Dir : StableDirs)
+    AddString(Dir);
+  CommonInvocation.generateCC1CommandLine(
+      [&](const Twine &Arg) { AddString(Arg.str()); });
+
+  CacheContext = Service.getModuleDepsCache().intern(Description);
+  return *CacheContext;
+}
+
+bool ModuleDepCollector::getCacheKey(const serialization::ModuleFile &MF,
+                                     const ModuleDeps &MD,
+                                     OptionalFileEntryRef ModuleMapEntry,
+                                     SmallVectorImpl<char> &Key) {
+  // Only implicitly-built module files are signed with a hash of their
+  // contents (except for the unhashed control block).
+  if (MF.Kind != serialization::MK_ImplicitModule ||
+      MF.Signature == ASTFileSignature())
+    return false;
+
+  // Prebuilt and explicitly-built dependencies aren't cacheable, so neither
+  // are their dependents.
+  for (const serialization::ModuleFile *Import : MF.Imports) {
+    auto It = CacheEntries.find(Import);
+    if (It == CacheEntries.end() || !It->second)
+      return false;
+  }
+
+  const void *Context = getCacheContext();
+  if (!Context)
+    return false;
+
+  auto AddBytes = [&](const void *Data, size_t Size) {
+    Key.append(static_cast<const char *>(Data),
+               static_cast<const char *>(Data) + Size);
+  };
+  auto AddPointer = [&](const void *P) { AddBytes(&P, sizeof(P)); };
+  auto AddSize = [&](size_t N) { AddBytes(&N, sizeof(N)); };
+  auto AddString = [&](StringRef S) {
+    AddSize(S.size());
+    AddBytes(S.data(), S.size());
+  };
+  auto AddBits = [&](const llvm::BitVector &Bits) {
+    AddSize(Bits.size());
+    for (unsigned I : Bits.set_bits())
+      AddSize(I);
+    AddSize(~size_t(0));
+  };
+
+  AddPointer(Context);
+  AddString(MF.FileName.str());
+  AddBytes(MF.Signature.data(), ASTFileSignature::size);
+  // The base directory can be relocated by the importer.
+  AddString(MF.BaseDirectory);
+  // These are in the unhashed control block.
+  AddBits(MF.SearchPathUsage);
+  AddBits(MF.VFSUsage);
+  AddString(MD.ID.ModuleName);
+  Key.push_back(MD.IsSystem);
+  Key.push_back(ModuleMapEntry.has_value());
+  AddString(ModuleMapEntry ? ModuleMapEntry->getNameAsRequested() : "");
+  AddString(MD.ClangModuleMapFile);
+  AddSize(MD.ClangModuleDeps.size());
+  for (serialization::ModuleFile *Import : MF.Imports) {
+    const ModuleDeps &ImportMD = *ModularDeps.find(Import)->second;
+    // The entry determines the ID and the other properties of the import.
+    AddPointer(CacheEntries.lookup(Import));
+    AddPointer(Service.getModuleDepsCache().intern(
+        Controller.lookupModuleOutput(ImportMD, ModuleOutputKind::ModuleFile)));
+  }
+  return true;
 }
 
 void ModuleDepCollector::addAllModuleDeps(serialization::ModuleFile &MF,

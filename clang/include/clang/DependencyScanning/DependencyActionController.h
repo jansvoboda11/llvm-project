@@ -90,6 +90,15 @@ public:
                                         const ModuleDeps &MD) {
     return true;
   }
+
+  /// Whether the scanner may reuse parts of the module dependency information
+  /// computed while scanning other translation units, notably the context
+  /// hash (see \c ModuleDepsCache). The scanner still calls
+  /// \c lookupModuleOutput() and \c finalizeModuleInvocation() for each
+  /// translation unit, but it assumes that \c finalizeModuleInvocation()
+  /// modifies the invocation based only on the invocation and the module
+  /// dependency passed to it.
+  virtual bool canReuseModuleDeps() const { return false; }
 };
 } // namespace dependencies
 } // namespace clang

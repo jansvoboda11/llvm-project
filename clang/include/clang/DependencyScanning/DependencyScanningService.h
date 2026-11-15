@@ -14,12 +14,14 @@
 #include "clang/DependencyScanning/InProcessModuleCache.h"
 #include "llvm/ADT/BitmaskEnum.h"
 #include "llvm/ADT/FunctionExtras.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/thread.h"
 
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <shared_mutex>
 #include <vector>
 
 namespace clang {
@@ -109,6 +111,11 @@ struct DependencyScanningServiceOptions {
   /// Whether to automatically flush the module cache from memory to disk. PCMs
   /// get flushed on a background thread as soon as they're built.
   bool FlushModuleCache = true;
+  /// Whether to reuse the expensive parts of a module's dependency information
+  /// (e.g. its context hash) across the translation units scanned by this
+  /// service, when they see the same module file in the same context. See
+  /// \c ModuleDepsCache.
+  bool CacheModuleDeps = true;
   /// Whether the caching VFS should cache missing filesystem entries.
   bool CacheNegativeStats = shouldCacheNegativeStatsDefault();
   /// Whether the caching VFS should cache missing filesystem entries in the
@@ -206,6 +213,62 @@ private:
   std::vector<llvm::thread> Threads;
 };
 
+/// Caches the parts of \c ModuleDeps that are expensive to compute and that the
+/// \c ModuleDepCollector would otherwise recompute for every translation unit
+/// importing the module: the context hash (which requires generating the
+/// module's whole command line), the module map files the module needs, and
+/// whether it is in stable directories.
+///
+/// The keys are built by \c ModuleDepCollector and describe all inputs of that
+/// computation: the scanning context (the invocation common to all modules of
+/// a translation unit, the working directory, the stable directories), the
+/// module file (path and signature), the properties of the module and the
+/// output paths of its dependencies as seen by the translation unit, and the
+/// cache entries of its dependencies. Like the shared filesystem cache, this
+/// assumes the file system doesn't change during the lifetime of the service.
+///
+/// Entries are never removed, so their addresses can identify them in the keys
+/// of dependent modules. A module file rebuilt with different contents has a
+/// different signature, and thus different keys.
+///
+/// This class is thread-safe.
+class ModuleDepsCache {
+public:
+  /// The cached results for a module in a scanning context.
+  struct Entry {
+    std::string ContextHash;
+    std::vector<std::string> ModuleMapFileDeps;
+    bool IsInStableDirectories = false;
+    bool IgnoreCWD = false;
+
+    friend bool operator==(const Entry &LHS, const Entry &RHS) {
+      return LHS.ContextHash == RHS.ContextHash &&
+             LHS.ModuleMapFileDeps == RHS.ModuleMapFileDeps &&
+             LHS.IsInStableDirectories == RHS.IsInStableDirectories &&
+             LHS.IgnoreCWD == RHS.IgnoreCWD;
+    }
+  };
+
+  /// Returns a stable identity for \p String (e.g. the description of a
+  /// scanning context), the same for equal strings. Keys use it to stay small.
+  const void *intern(StringRef String);
+
+  /// Returns the entry for \p Key, or null.
+  const Entry *lookup(StringRef Key) const;
+
+  /// Adds \p E as the entry for \p Key, unless another thread did so first.
+  /// Returns the entry stored for \p Key.
+  const Entry &insert(StringRef Key, Entry E);
+
+  /// Returns the number of entries.
+  size_t size() const;
+
+private:
+  mutable std::shared_mutex Mutex;
+  llvm::StringSet<> Strings;
+  llvm::StringMap<Entry> Entries;
+};
+
 /// The dependency scanning service contains shared configuration and state that
 /// is used by the individual dependency scanning workers.
 class DependencyScanningService {
@@ -240,6 +303,8 @@ public:
 
   ModuleCacheEntries &getModuleCacheEntries() { return ModCacheEntries; }
 
+  ModuleDepsCache &getModuleDepsCache() { return ModDepsCache; }
+
   /// Add a path that changed since the previous scan, so that cached scanning
   /// modules depending on it are rebuilt. Requires
   /// \c ValidateAgainstInvalidatedPaths.
@@ -271,6 +336,8 @@ private:
   DependencyScanningWorkerFilesystemPool WorkerFSPool;
   /// The global module cache entries.
   ModuleCacheEntries ModCacheEntries;
+  /// The global cache of module dependency information.
+  ModuleDepsCache ModDepsCache;
   /// The logger of dependency scanning actions.
   AtomicLineLogger Logger;
   /// Asynchronous module compiles. They reference everything above.

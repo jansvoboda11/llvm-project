@@ -148,6 +148,15 @@ private:
   std::optional<P1689ModuleInfo> ProvidedStdCXXModule;
   std::vector<P1689ModuleInfo> RequiredStdCXXModules;
 
+  /// The identity of this translation unit's scanning context in the
+  /// \c ModuleDepsCache, or null if the cache can't be used. Computed lazily.
+  std::optional<const void *> CacheContext;
+  /// The \c ModuleDepsCache entries of the handled modules, or null for
+  /// modules whose dependency information can't be cached.
+  llvm::DenseMap<const serialization::ModuleFile *,
+                 const ModuleDepsCache::Entry *>
+      CacheEntries;
+
   /// A pointer to the preprocessor callback so we can invoke it directly
   /// if needed. The callback is created and added to a Preprocessor instance by
   /// attachToPreprocessor and the Preprocessor instance owns it.
@@ -158,6 +167,30 @@ private:
 
   /// Returns the ID or nothing if the dependency is spurious and is ignored.
   std::optional<ModuleID> handleTopLevelModule(serialization::ModuleFile *MF);
+
+  /// Returns the identity of this translation unit's scanning context in the
+  /// \c ModuleDepsCache, or null if the cache can't be used.
+  const void *getCacheContext();
+
+  /// Builds the \c ModuleDepsCache key for the module \p MD that comes from
+  /// \p MF, after its dependencies have been handled. Returns false if its
+  /// dependency information can't be cached.
+  bool getCacheKey(const serialization::ModuleFile &MF, const ModuleDeps &MD,
+                   OptionalFileEntryRef ModuleMapEntry,
+                   SmallVectorImpl<char> &Key);
+
+  /// Computes the parts of \p MD that \c ModuleDepsCache caches, sets
+  /// \p Entry to them, and returns the module's invocation without outputs.
+  CowCompilerInvocation
+  computeCachedModuleDeps(serialization::ModuleFile &MF, ModuleDeps &MD,
+                          OptionalFileEntryRef ModuleMapEntry,
+                          ModuleDepsCache::Entry &Entry);
+
+  /// Returns the invocation without outputs for \p MD from \p MF, and sets
+  /// \p IgnoreCWD. If \p Cached is set, reuses its \c IgnoreCWD.
+  CowCompilerInvocation
+  getModuleInvocation(serialization::ModuleFile &MF, const ModuleDeps &MD,
+                      const ModuleDepsCache::Entry *Cached, bool &IgnoreCWD);
 
   /// Adds direct module dependencies to the ModuleDeps instance. This includes
   /// prebuilt module and implicitly-built modules.
@@ -201,10 +234,9 @@ private:
   /// Add paths that require looking up outputs to the given dependencies.
   void addOutputPaths(CowCompilerInvocation &CI, ModuleDeps &Deps);
 
-  /// Compute the context hash for \p Deps, and create the mapping
-  /// \c ModuleDepsByID[Deps.ID] = &Deps.
-  void associateWithContextHash(const CowCompilerInvocation &CI,
-                                ModuleDeps &Deps);
+  /// Compute the context hash for \p Deps.
+  std::string computeContextHash(const CowCompilerInvocation &CI,
+                                 const ModuleDeps &Deps);
 };
 
 /// Resets codegen options that don't affect modules/PCH.
