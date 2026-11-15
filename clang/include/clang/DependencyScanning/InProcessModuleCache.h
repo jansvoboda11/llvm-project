@@ -11,12 +11,14 @@
 
 #include "clang/Basic/AtomicLineLogger.h"
 #include "clang/Serialization/ModuleCache.h"
+#include "llvm/ADT/FunctionExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -52,6 +54,10 @@ struct ModuleCacheEntry {
   std::shared_ptr<const llvm::MemoryBuffer> Buffer;
   /// The modification time of the entry.
   time_t ModTime = 0;
+
+  /// The build of this PCM that has been scheduled, but not started yet. It
+  /// holds the lock of this entry. Guarded by \c Mutex.
+  llvm::unique_function<void()> PendingBuild;
 };
 
 using ModuleCacheMapEntry =
@@ -86,6 +92,33 @@ struct ModuleCacheEntries {
 
   ~ModuleCacheEntries();
 
+  ModuleCacheMapEntry &getOrCreateMapEntry(StringRef Filename);
+  ModuleCacheEntry &getOrCreateEntry(StringRef Filename) {
+    return *getOrCreateMapEntry(Filename).second;
+  }
+
+  /// Registers \p Build as the not-yet-started build of the PCM \p Filename.
+  /// The build must own the lock of the PCM and release it when it finishes
+  /// or gets destroyed.
+  ///
+  /// \returns The function to schedule. It runs the build, unless it has
+  /// been taken over by someone who needed the PCM sooner: waiting for the
+  /// lock of a PCM whose build has not started runs the build in place. This
+  /// way nobody ever waits for work that is merely queued, which keeps a
+  /// bounded number of threads from starving each other.
+  std::function<void()> deferBuild(StringRef Filename,
+                                   llvm::unique_function<void()> Build);
+
+  /// If set, invoked with \c true right before a thread blocks waiting for
+  /// a lock and with \c false once it resumes. Must be set before the
+  /// entries get used concurrently.
+  std::function<void(bool)> OnWaitingForLock;
+
+  /// Makes the functions returned from \c deferBuild() drop the builds that
+  /// have not started yet instead of running them.
+  void cancelDeferredBuilds() { DeferredBuildsCancelled = true; }
+  bool areDeferredBuildsCancelled() const { return DeferredBuildsCancelled; }
+
 private:
   /// Flushes a single cache entry.
   static void flushEntry(StringRef Path, ModuleCacheEntry &Entry,
@@ -99,6 +132,8 @@ private:
   std::condition_variable FlushCondVar;
   bool StopFlushing = false;
   std::thread Flusher;
+
+  std::atomic<bool> DeferredBuildsCancelled = false;
 
   mutable std::mutex InvalidatedPathsMutex;
   llvm::StringSet<> InvalidatedPaths;
