@@ -57,6 +57,12 @@ class TargetInfo;
 class ExternalSubmoduleSource {
 public:
   virtual Module *getSubmodule(uint32_t GlobalID) = 0;
+
+  /// Visit the (resolved) top-level header filenames of the given submodule.
+  virtual void
+  visitTopHeaderFilenames(uint32_t GlobalID,
+                          llvm::function_ref<void(StringRef)> Visitor) = 0;
+
   virtual ~ExternalSubmoduleSource() = default;
 };
 
@@ -441,8 +447,12 @@ private:
   /// \c SubModules vector at which that submodule resides.
   llvm::StringMap<unsigned> SubModuleIndex;
 
-  /// top-level header filenames that aren't resolved to FileEntries yet.
-  std::vector<std::string> TopHeaderNames;
+  /// The external source of top-level header filenames that aren't resolved
+  /// to FileEntries yet. They're only read on demand by \c getTopHeaders().
+  ExternalSubmoduleSource *TopHeadersSource = nullptr;
+
+  /// The ID of this module in \c TopHeadersSource.
+  uint32_t TopHeadersSourceID = 0;
 
   /// The ID used when referencing this module within a VisibleModuleSet.
   unsigned VisibilityID;
@@ -813,6 +823,9 @@ private:
     /// The top-level headers associated with this module.
     llvm::SetVector<FileEntryRef> TopHeaders;
 
+    /// Top-level header filenames that aren't resolved to FileEntries yet.
+    SmallVector<std::string, 0> TopHeaderNames;
+
     /// Cache of modules visible to lookup in this module.
     llvm::DenseSet<const Module *> VisibleModulesCache;
 
@@ -824,7 +837,7 @@ private:
              DirectUses.empty() && UndeclaredUses.empty() &&
              LinkLibraries.empty() && ConfigMacros.empty() &&
              Conflicts.empty() && TopHeaders.empty() &&
-             VisibleModulesCache.empty();
+             TopHeaderNames.empty() && VisibleModulesCache.empty();
     }
   };
 
@@ -1248,8 +1261,12 @@ public:
 
   /// Add a top-level header filename associated with this module.
   void addTopHeaderFilename(StringRef Filename) {
-    TopHeaderNames.push_back(std::string(Filename));
+    getOrCreateRare().TopHeaderNames.push_back(std::string(Filename));
   }
+
+  /// Let \p Source provide the top-level header filenames of this module
+  /// (with ID \p ID in \p Source) when they're first needed.
+  void setExternalTopHeaders(ExternalSubmoduleSource *Source, uint32_t ID);
 
   /// The top-level headers associated with this module.
   ArrayRef<FileEntryRef> getTopHeaders(FileManager &FileMgr);

@@ -478,14 +478,38 @@ void Module::addTopHeader(FileEntryRef File) {
   getOrCreateRare().TopHeaders.insert(File);
 }
 
+void Module::setExternalTopHeaders(ExternalSubmoduleSource *Source,
+                                   uint32_t ID) {
+  assert(Source && "No external source");
+  if (TopHeadersSource == Source && TopHeadersSourceID == ID)
+    return;
+  // Keep the filenames from the previous source, if any.
+  if (TopHeadersSource)
+    TopHeadersSource->visitTopHeaderFilenames(
+        TopHeadersSourceID,
+        [&](StringRef Filename) { addTopHeaderFilename(Filename); });
+  TopHeadersSource = Source;
+  TopHeadersSourceID = ID;
+}
+
 ArrayRef<FileEntryRef> Module::getTopHeaders(FileManager &FileMgr) {
-  if (!TopHeaderNames.empty()) {
-    for (StringRef TopHeaderName : TopHeaderNames)
+  if (Rare && !Rare->TopHeaderNames.empty()) {
+    for (StringRef TopHeaderName : Rare->TopHeaderNames)
       if (auto FE = FileMgr.getOptionalFileRef(TopHeaderName))
-        getOrCreateRare().TopHeaders.insert(*FE);
-    TopHeaderNames.clear();
+        Rare->TopHeaders.insert(*FE);
+    Rare->TopHeaderNames.clear();
   }
 
+  if (TopHeadersSource) {
+    ExternalSubmoduleSource *Source = std::exchange(TopHeadersSource, nullptr);
+    Source->visitTopHeaderFilenames(
+        TopHeadersSourceID, [&](StringRef TopHeaderName) {
+          if (auto FE = FileMgr.getOptionalFileRef(TopHeaderName))
+            getOrCreateRare().TopHeaders.insert(*FE);
+        });
+  }
+
+  releaseRareIfEmpty();
   if (!Rare)
     return {};
   return Rare->TopHeaders.getArrayRef();
