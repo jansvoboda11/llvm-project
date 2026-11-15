@@ -260,7 +260,8 @@ static void ParseArgs(int argc, char **argv) {
 
   Verbose = Args.hasArg(OPT_verbose);
 
-  AsyncScanModules = Args.hasArg(OPT_async_scan_modules);
+  AsyncScanModules =
+      Args.hasFlag(OPT_async_scan_modules, OPT_no_async_scan_modules, true);
 
   RoundTripArgs = Args.hasArg(OPT_round_trip_args);
 

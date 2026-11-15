@@ -6,7 +6,7 @@
 // RUN: split-file %s %t
 // RUN: sed -e "s|DIR|%/t|g" %t/cdb.json.template > %t/cdb.json
 
-// RUN: clang-scan-deps -compilation-database %t/cdb.json \
+// RUN: clang-scan-deps -no-async-scan-modules -compilation-database %t/cdb.json \
 // RUN:   -format experimental-full -log-path=%t/scan.log -j 2 -o %t/deps.json
 
 // Verify both TUs were scanned.

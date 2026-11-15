@@ -53,6 +53,7 @@ def emit_visible_modules
 def verbose : F<"v", "Use verbose output">;
 
 def async_scan_modules : F<"async-scan-modules", "Scan modules asynchronously">;
+def no_async_scan_modules : F<"no-async-scan-modules", "Compile the modules a scan needs one at a time on the scanning thread">;
 
 def round_trip_args : F<"round-trip-args", "verify that command-line arguments are canonical by parsing and re-serializing">;
 
