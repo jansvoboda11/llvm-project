@@ -5,7 +5,10 @@
 // RUN: mkdir %t/ModulesCache
 // RUN: touch %t/ModulesCache/Unusable.pcm
 
-// RUN: not clang-scan-deps -format experimental-full -mode preprocess-dependency-directives -- \
+// The synchronous scan is asked for, because scanning modules asynchronously
+// compiles the modules a module is likely to import ahead of time, including
+// the ones past an import that turns out to fail.
+// RUN: not clang-scan-deps -no-async-scan-modules -format experimental-full -mode preprocess-dependency-directives -- \
 // RUN:   %clang -fmodules -fimplicit-modules -Xclang -fdisable-module-hash -fmodules-cache-path=%t/ModulesCache \
 // RUN:   -F %t/Frameworks -c %t/test.m -o %t/test.o
 // RUN: ls %t/ModulesCache | not grep AfterUnusable
