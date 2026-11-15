@@ -1175,6 +1175,39 @@ class CompilerInstanceWithContext {
                        {Worker.MakeLocalFS, ScanOverlayFS});
   }
 
+  /// Compiles the module \p ModuleName asynchronously if its PCM is out of
+  /// date. The compile discovers the imports of the module and compiles them
+  /// asynchronously in turn.
+  void prescanModuleAsync(StringRef ModuleName,
+                          DependencyActionController &Controller) {
+    auto ModCache = makeInProcessModuleCache(
+        Worker.Service.getModuleCacheEntries(), Worker.Service.getLogger());
+    CompilerInstance PrescanCI(
+        std::make_shared<CompilerInvocation>(CIPtr->getInvocation()),
+        Worker.PCHContainerOps, std::move(ModCache));
+
+    DiagnosticConsumer DiagConsumer;
+    initializeScanCompilerInstance(PrescanCI, ScanFS, &DiagConsumer,
+                                   Worker.Service, Worker.DepFS);
+    if (!PrescanCI.createTarget())
+      return;
+
+    // Import the module in single-module-parse-mode, which hands it over to
+    // the asynchronous compiles instead of loading it.
+    SingleTUWithAsyncModuleCompiles Action(Worker.Service, Controller,
+                                           {Worker.MakeLocalFS, ScanOverlayFS});
+    if (!Action.BeginSourceFile(PrescanCI,
+                                PrescanCI.getFrontendOpts().Inputs[0]))
+      return;
+    Preprocessor &PP = PrescanCI.getPreprocessor();
+    SourceManager &SM = PP.getSourceManager();
+    SourceLocation Loc = SM.getLocForStartOfFile(SM.getMainFileID());
+    IdentifierLoc Path[] = {{Loc, PP.getIdentifierInfo(ModuleName)}};
+    (void)PrescanCI.loadModule(Loc, Path, Module::Hidden,
+                               /*IsInclusionDirective=*/false);
+    Action.EndSourceFile();
+  }
+
   /// Whether modules can be compiled asynchronously on behalf of this scan.
   bool canPrescanModulesAsync() const {
     if (!Worker.Service.getOpts().AsyncScanModules)
@@ -1293,7 +1326,14 @@ public:
                            FileType, PrevFID, IDLocation);
     }
 
-    // FIXME: Scan modules asynchronously here as well.
+    // Loading the module compiles it (and everything it imports, one module
+    // after another) on this thread. Hand the compile over to the
+    // asynchronous compiles first, which discover the imports of the module
+    // up front and compile them in parallel. This thread then ends up waiting
+    // for the result, or running the compile itself if no other thread picked
+    // it up yet.
+    if (canPrescanModulesAsync())
+      prescanModuleAsync(ModuleName, Controller);
 
     SrcLocOffset++;
     SmallVector<IdentifierLoc, 2> Path;
