@@ -5,7 +5,7 @@
 // RUN: split-file %s %t
 // RUN: sed -e "s|DIR|%/t|g" %t/cdb.json.template > %t/cdb.json
 
-// RUN: clang-scan-deps -compilation-database %t/cdb.json \
+// RUN: clang-scan-deps -no-async-scan-modules -compilation-database %t/cdb.json \
 // RUN:   -format experimental-full -log-path=%t/scan.log -j 1 -o %t/deps.json
 // The background thread flushes PCMs at nondeterministic points, ignore that.
 // RUN: grep -v pcm_flush: %t/scan.log | FileCheck %s

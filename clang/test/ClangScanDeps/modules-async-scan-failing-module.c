@@ -7,7 +7,8 @@
 // RUN: sed "s|DIR|%/t|g" %t/cdb.json.template > %t/cdb.json
 
 // RUN: not clang-scan-deps -compilation-database %t/cdb.json -j 2 \
-// RUN:   -format experimental-full -log-path=%t/sync.txt 2> %t/sync.err
+// RUN:   -no-async-scan-modules -format experimental-full \
+// RUN:   -log-path=%t/sync.txt 2> %t/sync.err
 // RUN: grep "pcm_compile: .*/F-" %t/sync.txt | count 1
 
 // RUN: rm -rf %t/cache

@@ -6,7 +6,7 @@
 // RUN: split-file %s %t
 // RUN: sed "s|DIR|%/t|g" %t/cdb.json.template > %t/cdb.json
 
-// RUN: clang-scan-deps -compilation-database %t/cdb.json -j 2 \
+// RUN: clang-scan-deps -no-async-scan-modules -compilation-database %t/cdb.json -j 2 \
 // RUN:   -format experimental-full -tu-buffer-path %t/tu.c > %t/sync.json
 
 // RUN: rm -rf %t/cache

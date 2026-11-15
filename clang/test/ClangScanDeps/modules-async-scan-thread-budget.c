@@ -7,7 +7,7 @@
 // RUN: split-file %s %t
 // RUN: sed -e "s|DIR|%/t|g" %t/cdb.json.in > %t/cdb.json
 
-// RUN: clang-scan-deps -compilation-database %t/cdb.json -j 1 \
+// RUN: clang-scan-deps -no-async-scan-modules -compilation-database %t/cdb.json -j 1 \
 // RUN:   -format experimental-full > %t/sync.json
 
 // With a single thread nothing can run in parallel, so discovering modules
