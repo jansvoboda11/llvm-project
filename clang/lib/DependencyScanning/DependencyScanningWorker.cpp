@@ -511,13 +511,267 @@ initializeScanInstanceDependencyCollector(
 }
 
 namespace {
+/// A file system that the scan shares with the asynchronous compiles of its
+/// modules, even though it need not be thread-safe: all accesses through the
+/// views handed out by this class are serialized. Files and directory listings
+/// are read in full while doing so, so that nothing refers to the file system
+/// once an access is over.
+///
+/// The compiles may outlive the scan, but the file system belongs to the
+/// caller again once the scan returns. It gets detached then, and all further
+/// accesses fail.
+class SharedOverlay : public llvm::ThreadSafeRefCountedBase<SharedOverlay> {
+  std::mutex Mutex;
+  IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS;
+  /// The working directory \c FS is currently in.
+  std::string WorkingDir;
+
+public:
+  explicit SharedOverlay(IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS)
+      : FS(std::move(FS)) {
+    if (auto WD = this->FS->getCurrentWorkingDirectory())
+      WorkingDir = std::move(*WD);
+  }
+
+  /// Creates a view for use by a single thread at a time. Views track their
+  /// working directories on their own, starting out in that of the file
+  /// system.
+  IntrusiveRefCntPtr<llvm::vfs::FileSystem> makeView();
+
+  void detach() {
+    std::lock_guard<std::mutex> Lock(Mutex);
+    FS = nullptr;
+  }
+
+  bool isDetached() {
+    std::lock_guard<std::mutex> Lock(Mutex);
+    return !FS;
+  }
+
+  /// Runs \p Access on the file system in the working directory \p WD.
+  template <typename T>
+  T access(StringRef WD,
+           llvm::function_ref<T(llvm::vfs::FileSystem &)> Access) {
+    std::lock_guard<std::mutex> Lock(Mutex);
+    if (!FS)
+      return std::make_error_code(std::errc::operation_canceled);
+    if (WD != WorkingDir) {
+      FS->setCurrentWorkingDirectory(WD);
+      WorkingDir = WD.str();
+    }
+    return Access(*FS);
+  }
+
+  /// Changes \p WD, the working directory of a view, to \p Path.
+  std::error_code setWorkingDir(std::string &WD, const Twine &Path) {
+    return access<std::error_code>(WD, [&](llvm::vfs::FileSystem &FS) {
+      if (std::error_code EC = FS.setCurrentWorkingDirectory(Path))
+        return EC;
+      llvm::ErrorOr<std::string> NewWD = FS.getCurrentWorkingDirectory();
+      WorkingDir = NewWD ? *NewWD : Path.str();
+      WD = WorkingDir;
+      return std::error_code();
+    });
+  }
+};
+
+/// A file of a \c SharedOverlay, read in full.
+class SharedOverlayFile : public llvm::vfs::File {
+  llvm::ErrorOr<llvm::vfs::Status> Status;
+  llvm::ErrorOr<std::string> Name;
+  llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> Buffer;
+
+  SharedOverlayFile(llvm::vfs::File &F)
+      : Status(F.status()), Name(F.getName()), Buffer(F.getBuffer("")) {
+    // The buffer may refer to memory owned by the file system.
+    if (Buffer)
+      Buffer = llvm::MemoryBuffer::getMemBufferCopy((*Buffer)->getBuffer());
+  }
+
+public:
+  static llvm::ErrorOr<std::unique_ptr<llvm::vfs::File>>
+  read(llvm::ErrorOr<std::unique_ptr<llvm::vfs::File>> F) {
+    if (!F)
+      return F;
+    return std::unique_ptr<llvm::vfs::File>(new SharedOverlayFile(**F));
+  }
+
+  llvm::ErrorOr<llvm::vfs::Status> status() override { return Status; }
+  llvm::ErrorOr<std::string> getName() override { return Name; }
+  llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>>
+  getBuffer(const Twine &Name, int64_t, bool, bool) override {
+    if (!Buffer)
+      return Buffer.getError();
+    return llvm::MemoryBuffer::getMemBufferCopy((*Buffer)->getBuffer(), Name);
+  }
+  std::error_code close() override { return {}; }
+};
+
+/// A directory listing of a \c SharedOverlay, read in full.
+class SharedOverlayDirIterImpl : public llvm::vfs::detail::DirIterImpl {
+  std::vector<llvm::vfs::directory_entry> Entries;
+  /// The error the listing ended with.
+  std::error_code EC;
+  size_t Next = 0;
+
+public:
+  explicit SharedOverlayDirIterImpl(llvm::vfs::directory_iterator It) {
+    for (; !EC && It != llvm::vfs::directory_iterator(); It.increment(EC))
+      Entries.push_back(*It);
+    (void)increment();
+  }
+
+  std::error_code increment() override {
+    if (Next == Entries.size()) {
+      CurrentEntry = llvm::vfs::directory_entry();
+      return std::exchange(EC, {});
+    }
+    CurrentEntry = Entries[Next++];
+    return {};
+  }
+};
+
+/// The view of a \c SharedOverlay for a single thread.
+class SharedOverlayView : public llvm::vfs::FileSystem {
+  IntrusiveRefCntPtr<SharedOverlay> Overlay;
+  std::string WorkingDir;
+
+  template <typename T>
+  T access(llvm::function_ref<T(llvm::vfs::FileSystem &)> Access) const {
+    return Overlay->access<T>(WorkingDir, Access);
+  }
+
+public:
+  SharedOverlayView(IntrusiveRefCntPtr<SharedOverlay> Overlay,
+                    std::string WorkingDir)
+      : Overlay(std::move(Overlay)), WorkingDir(std::move(WorkingDir)) {}
+
+  llvm::ErrorOr<llvm::vfs::Status> status(const Twine &Path) override {
+    return access<llvm::ErrorOr<llvm::vfs::Status>>(
+        [&](llvm::vfs::FileSystem &FS) { return FS.status(Path); });
+  }
+
+  llvm::ErrorOr<std::unique_ptr<llvm::vfs::File>>
+  openFileForRead(const Twine &Path) override {
+    return access<llvm::ErrorOr<std::unique_ptr<llvm::vfs::File>>>(
+        [&](llvm::vfs::FileSystem &FS) {
+          return SharedOverlayFile::read(FS.openFileForRead(Path));
+        });
+  }
+
+  llvm::ErrorOr<std::unique_ptr<llvm::vfs::File>>
+  openFileForReadBinary(const Twine &Path) override {
+    return access<llvm::ErrorOr<std::unique_ptr<llvm::vfs::File>>>(
+        [&](llvm::vfs::FileSystem &FS) {
+          return SharedOverlayFile::read(FS.openFileForReadBinary(Path));
+        });
+  }
+
+  llvm::vfs::directory_iterator dir_begin(const Twine &Dir,
+                                          std::error_code &EC) override {
+    auto Impl =
+        access<llvm::ErrorOr<std::shared_ptr<SharedOverlayDirIterImpl>>>(
+            [&](llvm::vfs::FileSystem &FS)
+                -> llvm::ErrorOr<std::shared_ptr<SharedOverlayDirIterImpl>> {
+              std::error_code DirEC;
+              llvm::vfs::directory_iterator It = FS.dir_begin(Dir, DirEC);
+              if (DirEC)
+                return DirEC;
+              return std::make_shared<SharedOverlayDirIterImpl>(std::move(It));
+            });
+    if (!Impl) {
+      EC = Impl.getError();
+      return {};
+    }
+    EC = {};
+    return llvm::vfs::directory_iterator(std::move(*Impl));
+  }
+
+  std::error_code setCurrentWorkingDirectory(const Twine &Path) override {
+    return Overlay->setWorkingDir(WorkingDir, Path);
+  }
+
+  llvm::ErrorOr<std::string> getCurrentWorkingDirectory() const override {
+    return WorkingDir;
+  }
+
+  std::error_code getRealPath(const Twine &Path,
+                              SmallVectorImpl<char> &Output) override {
+    return access<std::error_code>([&](llvm::vfs::FileSystem &FS) {
+      return FS.getRealPath(Path, Output);
+    });
+  }
+
+  bool exists(const Twine &Path) override {
+    llvm::ErrorOr<bool> Exists = access<llvm::ErrorOr<bool>>(
+        [&](llvm::vfs::FileSystem &FS) { return FS.exists(Path); });
+    return Exists && *Exists;
+  }
+
+  std::error_code isLocal(const Twine &Path, bool &Result) override {
+    return access<std::error_code>(
+        [&](llvm::vfs::FileSystem &FS) { return FS.isLocal(Path, Result); });
+  }
+
+  std::error_code makeAbsolute(SmallVectorImpl<char> &Path) const override {
+    return access<std::error_code>(
+        [&](llvm::vfs::FileSystem &FS) { return FS.makeAbsolute(Path); });
+  }
+};
+
+IntrusiveRefCntPtr<llvm::vfs::FileSystem> SharedOverlay::makeView() {
+  std::lock_guard<std::mutex> Lock(Mutex);
+  return llvm::makeIntrusiveRefCnt<SharedOverlayView>(this, WorkingDir);
+}
+
+/// The file system the caller overlaid for one call into the worker. It gets
+/// shared with the asynchronous module compiles until the call returns.
+class ScanOverlay {
+  IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS;
+  IntrusiveRefCntPtr<SharedOverlay> Shared;
+
+public:
+  ScanOverlay(const DependencyScanningService &Service,
+              IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS) {
+    if (FS && Service.getOpts().AsyncScanModules)
+      Shared = llvm::makeIntrusiveRefCnt<SharedOverlay>(std::move(FS));
+    else
+      this->FS = std::move(FS);
+  }
+  ~ScanOverlay() {
+    if (Shared)
+      Shared->detach();
+  }
+  ScanOverlay(const ScanOverlay &) = delete;
+  ScanOverlay &operator=(const ScanOverlay &) = delete;
+
+  /// \returns the overlay for use by the thread of the scan, if any.
+  IntrusiveRefCntPtr<llvm::vfs::FileSystem> getFS() const {
+    return Shared ? Shared->makeView() : FS;
+  }
+
+  /// \returns the overlay to share with asynchronous module compiles, if any.
+  const IntrusiveRefCntPtr<SharedOverlay> &getShared() const { return Shared; }
+};
+
+/// The file systems a scan layers around the service-wide one, which the
+/// asynchronous compiles of its modules need to see as well.
+struct ScanVFSLayers {
+  /// Creates the file system local to the worker, if any.
+  std::function<IntrusiveRefCntPtr<llvm::vfs::FileSystem>()> MakeLocalFS;
+  /// The file system the caller overlaid for the scan, if any.
+  IntrusiveRefCntPtr<SharedOverlay> Overlay;
+};
+
 struct SingleModuleWithAsyncModuleCompiles : PreprocessOnlyAction {
   DependencyScanningService &Service;
   DependencyActionController &Controller;
+  ScanVFSLayers Layers;
 
   SingleModuleWithAsyncModuleCompiles(DependencyScanningService &Service,
-                                      DependencyActionController &Controller)
-      : Service(Service), Controller(Controller) {}
+                                      DependencyActionController &Controller,
+                                      ScanVFSLayers Layers)
+      : Service(Service), Controller(Controller), Layers(std::move(Layers)) {}
 
   bool BeginSourceFileAction(CompilerInstance &CI) override;
 };
@@ -527,10 +781,12 @@ struct SingleModuleWithAsyncModuleCompiles : PreprocessOnlyAction {
 struct SingleTUWithAsyncModuleCompiles : PreprocessOnlyAction {
   DependencyScanningService &Service;
   DependencyActionController &Controller;
+  ScanVFSLayers Layers;
 
   SingleTUWithAsyncModuleCompiles(DependencyScanningService &Service,
-                                  DependencyActionController &Controller)
-      : Service(Service), Controller(Controller) {}
+                                  DependencyActionController &Controller,
+                                  ScanVFSLayers Layers)
+      : Service(Service), Controller(Controller), Layers(std::move(Layers)) {}
 
   bool BeginSourceFileAction(CompilerInstance &CI) override;
 };
@@ -541,10 +797,13 @@ struct AsyncModuleCompile : PPCallbacks {
   CompilerInstance &CI;
   DependencyScanningService &Service;
   DependencyActionController &Controller;
+  ScanVFSLayers Layers;
 
   AsyncModuleCompile(CompilerInstance &CI, DependencyScanningService &Service,
-                     DependencyActionController &Controller)
-      : CI(CI), Service(Service), Controller(Controller) {}
+                     DependencyActionController &Controller,
+                     ScanVFSLayers Layers)
+      : CI(CI), Service(Service), Controller(Controller),
+        Layers(std::move(Layers)) {}
 
   void moduleLoadSkipped(Module *M) override {
     M = M->getTopLevelModule();
@@ -595,8 +854,16 @@ struct AsyncModuleCompile : PPCallbacks {
       return;
     }
 
+    // Once the scan returns, the caller may modify or destroy its overlay,
+    // which the compile can't access anymore. Don't write a PCM that could
+    // depend on what the compile failed to see then.
+    std::function<bool()> IsAbandoned;
+    if (Layers.Overlay)
+      IsAbandoned = [Overlay = Layers.Overlay] {
+        return Overlay->isDetached();
+      };
     auto MC = makeInProcessModuleCache(Service.getModuleCacheEntries(),
-                                       Service.getLogger());
+                                       Service.getLogger(), IsAbandoned);
     auto Lock = MC->getLock(ModuleFileName);
     bool Owned;
     if (llvm::Error LockErr = Lock->tryLock().moveInto(Owned)) {
@@ -609,9 +876,24 @@ struct AsyncModuleCompile : PPCallbacks {
     if (!Owned || Service.getModuleCacheEntries().isBuilt(ModuleFileName))
       return;
     // We should build the PCM.
+    //
+    // The compile gets a VFS of its own (the one of the importing instance
+    // is in use by its thread) that is put together the same way.
     IntrusiveRefCntPtr<llvm::vfs::FileSystem> VFS =
         llvm::makeIntrusiveRefCnt<DependencyScanningWorkerFilesystem>(
-            Service, Service.getOpts().MakeVFS());
+            Service, Service.getOpts().MakeVFS(),
+            Layers.MakeLocalFS ? Layers.MakeLocalFS() : nullptr);
+    if (Layers.Overlay) {
+      auto OverlayFS = llvm::makeIntrusiveRefCnt<llvm::vfs::OverlayFileSystem>(
+          std::move(VFS));
+      OverlayFS->pushOverlay(Layers.Overlay->makeView());
+      VFS = std::move(OverlayFS);
+    }
+    // The new VFS starts out in the working directory of the process. Make it
+    // match the importing instance, otherwise relative paths would resolve to
+    // different files (or not at all) and the PCM would be useless.
+    if (auto CWD = CI.getVirtualFileSystem().getCurrentWorkingDirectory())
+      VFS->setCurrentWorkingDirectory(*CWD);
     VFS = createVFSFromCompilerInvocation(CI.getInvocation(),
                                           CI.getDiagnostics(), std::move(VFS));
     auto DC = std::make_unique<DiagnosticConsumer>();
@@ -642,13 +924,17 @@ struct AsyncModuleCompile : PPCallbacks {
          ModCI2 = std::move(ModCI2), DC = std::move(DC),
          PrescanDC = std::move(PrescanDC),
          ModController = std::move(ModController), Service = &Service,
+         Layers = Layers, IsAbandoned = std::move(IsAbandoned),
          ModuleName = M->getTopLevelModuleName().str(),
          PCMPath = ModuleFileName.str().str()]() mutable {
+          // The compile wouldn't see the overlay anyway.
+          if (IsAbandoned && IsAbandoned())
+            return;
           llvm::CrashRecoveryContext CRC;
           (void)CRC.RunSafely([&] {
             // Quickly discovers and compiles modules for the real scan below.
             SingleModuleWithAsyncModuleCompiles Action1(*Service,
-                                                        *ModController);
+                                                        *ModController, Layers);
             (void)ModCI1->ExecuteAction(Action1);
             // The instance holds on to everything it loaded. Nothing needs it
             // anymore, and the compile is about to load its own.
@@ -685,7 +971,7 @@ bool SingleModuleWithAsyncModuleCompiles::BeginSourceFileAction(
     CompilerInstance &CI) {
   CI.getInvocation().getPreprocessorOpts().SingleModuleParseMode = true;
   CI.getPreprocessor().addPPCallbacks(
-      std::make_unique<AsyncModuleCompile>(CI, Service, Controller));
+      std::make_unique<AsyncModuleCompile>(CI, Service, Controller, Layers));
   return true;
 }
 
@@ -693,15 +979,17 @@ bool SingleTUWithAsyncModuleCompiles::BeginSourceFileAction(
     CompilerInstance &CI) {
   CI.getInvocation().getPreprocessorOpts().SingleModuleParseMode = true;
   CI.getPreprocessor().addPPCallbacks(
-      std::make_unique<AsyncModuleCompile>(CI, Service, Controller));
+      std::make_unique<AsyncModuleCompile>(CI, Service, Controller, Layers));
   return true;
 }
 } // namespace
 
 static void runTUModulePrescan(CompilerInstance &PrescanCI,
                                DependencyScanningService &Service,
-                               DependencyActionController &Controller) {
-  SingleTUWithAsyncModuleCompiles Action(Service, Controller);
+                               DependencyActionController &Controller,
+                               ScanVFSLayers Layers) {
+  SingleTUWithAsyncModuleCompiles Action(Service, Controller,
+                                         std::move(Layers));
   (void)PrescanCI.ExecuteAction(Action);
 }
 
@@ -793,6 +1081,9 @@ class CompilerInstanceWithContext {
 
   // Context - used by AsyncScan's prescan pass
   IntrusiveRefCntPtr<llvm::vfs::FileSystem> ScanFS;
+  /// The file system \c ScanFS has been overlaid with, as shared with the
+  /// asynchronous module compiles.
+  IntrusiveRefCntPtr<SharedOverlay> ScanOverlayFS;
 
   // Compiler Instance
   std::unique_ptr<CompilerInstance> CIPtr;
@@ -805,15 +1096,15 @@ class CompilerInstanceWithContext {
       : Worker(Worker), CWD(CWD), CommandLine(CMD.begin(), CMD.end()) {}
 
   bool initialize(DependencyActionController &Controller,
-                  DiagnosticsEngine &DiagEngine,
-                  IntrusiveRefCntPtr<llvm::vfs::FileSystem> OverlayFS) {
+                  DiagnosticsEngine &DiagEngine, const ScanOverlay &Overlay) {
     {
       auto LogLine = Worker.Service.getLogger().log();
       LogLine.logArray("init_compiler_instance_with_context:", " ",
                        CommandLine);
     }
 
-    ScanFS = Worker.makeEffectiveVFS(CWD, std::move(OverlayFS));
+    ScanOverlayFS = Overlay.getShared();
+    ScanFS = Worker.makeEffectiveVFS(CWD, Overlay.getFS());
     OriginalInvocation = createCompilerInvocation(CommandLine, DiagEngine);
     if (!OriginalInvocation) {
       DiagEngine.Report(diag::err_fe_expected_compiler_job)
@@ -880,7 +1171,8 @@ class CompilerInstanceWithContext {
     if (PrescanCI.getFrontendOpts().ProgramAction == frontend::GeneratePCH)
       PrescanCI.getLangOpts().CompilingPCH = true;
 
-    runTUModulePrescan(PrescanCI, Worker.Service, Controller);
+    runTUModulePrescan(PrescanCI, Worker.Service, Controller,
+                       {Worker.MakeLocalFS, ScanOverlayFS});
   }
 
   /// Whether modules can be compiled asynchronously on behalf of this scan.
@@ -894,13 +1186,13 @@ class CompilerInstanceWithContext {
 
 public:
   static std::optional<CompilerInstanceWithContext>
-  initializeFromCC1Commandline(
-      DependencyScanningWorker &Worker, StringRef CWD,
-      ArrayRef<std::string> CC1CommandLine, DiagnosticsEngine &DiagEngine,
-      IntrusiveRefCntPtr<llvm::vfs::FileSystem> OverlayFS,
-      DependencyActionController &Controller) {
+  initializeFromCC1Commandline(DependencyScanningWorker &Worker, StringRef CWD,
+                               ArrayRef<std::string> CC1CommandLine,
+                               DiagnosticsEngine &DiagEngine,
+                               const ScanOverlay &Overlay,
+                               DependencyActionController &Controller) {
     CompilerInstanceWithContext CIWC(Worker, CWD, CC1CommandLine);
-    if (!CIWC.initialize(Controller, DiagEngine, std::move(OverlayFS)))
+    if (!CIWC.initialize(Controller, DiagEngine, Overlay))
       return std::nullopt;
     return std::move(CIWC);
   }
@@ -908,19 +1200,18 @@ public:
   /// Initialize from a cc1 command line, reporting diagnostics to
   /// \p DiagConsumer.
   static std::optional<CompilerInstanceWithContext>
-  initializeFromCC1Commandline(
-      DependencyScanningWorker &Worker, StringRef CWD,
-      ArrayRef<std::string> CC1CommandLine, DiagnosticConsumer &DiagConsumer,
-      IntrusiveRefCntPtr<llvm::vfs::FileSystem> OverlayFS,
-      DependencyActionController &Controller) {
-    auto FS = Worker.makeEffectiveVFS(CWD, OverlayFS);
+  initializeFromCC1Commandline(DependencyScanningWorker &Worker, StringRef CWD,
+                               ArrayRef<std::string> CC1CommandLine,
+                               DiagnosticConsumer &DiagConsumer,
+                               const ScanOverlay &Overlay,
+                               DependencyActionController &Controller) {
+    auto FS = Worker.makeEffectiveVFS(CWD, Overlay.getFS());
     auto DiagOpts = createScanningDiagOptions(CC1CommandLine);
     auto DiagEngine =
         CompilerInstance::createDiagnostics(*FS, *DiagOpts, &DiagConsumer,
                                             /*ShouldOwnClient=*/false);
     return initializeFromCC1Commandline(Worker, CWD, CC1CommandLine,
-                                        *DiagEngine, std::move(OverlayFS),
-                                        Controller);
+                                        *DiagEngine, Overlay, Controller);
   }
 
   bool computeDependencies(StringRef ModuleName, DependencyConsumer &Consumer,
@@ -1095,8 +1386,8 @@ public:
 
 DependencyScanningWorker::DependencyScanningWorker(
     DependencyScanningService &Service,
-    IntrusiveRefCntPtr<llvm::vfs::FileSystem> LocalFS)
-    : Service(Service) {
+    std::function<IntrusiveRefCntPtr<llvm::vfs::FileSystem>()> MakeLocalFS)
+    : Service(Service), MakeLocalFS(std::move(MakeLocalFS)) {
   PCHContainerOps = std::make_shared<PCHContainerOperations>();
   // We need to read object files from PCH built outside the scanner.
   PCHContainerOps->registerReader(
@@ -1113,7 +1404,8 @@ DependencyScanningWorker::DependencyScanningWorker(
   }
 
   DepFS = llvm::makeIntrusiveRefCnt<DependencyScanningWorkerFilesystem>(
-      Service, std::move(BaseFS), std::move(LocalFS));
+      Service, std::move(BaseFS),
+      this->MakeLocalFS ? this->MakeLocalFS() : nullptr);
 }
 
 DependencyScanningWorker::~DependencyScanningWorker() = default;
@@ -1139,7 +1431,8 @@ bool DependencyScanningWorker::computeDependencies(
     DiagnosticConsumer &DiagConsumer,
     IntrusiveRefCntPtr<llvm::vfs::FileSystem> OverlayFS) {
   DependencyScanningService::ThreadSlot Slot(Service);
-  auto FS = makeEffectiveVFS(WorkingDirectory, OverlayFS);
+  ScanOverlay Overlay(Service, std::move(OverlayFS));
+  auto FS = makeEffectiveVFS(WorkingDirectory, Overlay.getFS());
 
   bool Scanned = false;
   std::shared_ptr<ModuleDepCollector> MDC;
@@ -1172,7 +1465,7 @@ bool DependencyScanningWorker::computeDependencies(
       // scan.
       Scanned = true;
       auto Result = CompilerInstanceWithContext::initializeFromCC1Commandline(
-          *this, WorkingDirectory, Cmd, *DiagEngine, OverlayFS, Controller);
+          *this, WorkingDirectory, Cmd, *DiagEngine, Overlay, Controller);
       if (!Result)
         return false;
       CIWC.emplace(std::move(*Result));
@@ -1205,11 +1498,11 @@ bool DependencyScanningWorker::computeDependenciesByName(
     DiagnosticConsumer &DiagConsumer, DependencyActionController &Controller,
     llvm::function_ref<std::optional<std::string>()> getNextName,
     DependencyConsumer &DepConsumer) {
+  ScanOverlay Overlay(Service, std::move(OverlayFS));
   std::optional<CompilerInstanceWithContext> CIWC = [&] {
     DependencyScanningService::ThreadSlot Slot(Service);
     return CompilerInstanceWithContext::initializeFromCC1Commandline(
-        *this, CWD, CC1CommandLine, DiagConsumer, std::move(OverlayFS),
-        Controller);
+        *this, CWD, CC1CommandLine, DiagConsumer, Overlay, Controller);
   }();
   if (!CIWC)
     return false;
@@ -1233,10 +1526,10 @@ DependencyScanningWorker::computeModuleMapsForModules(
     DiagnosticConsumer &DiagConsumer, DependencyActionController &Controller,
     ArrayRef<StringRef> ModuleNames) {
   DependencyScanningService::ThreadSlot Slot(Service);
+  ScanOverlay Overlay(Service, std::move(OverlayFS));
   std::optional<CompilerInstanceWithContext> CIWC =
       CompilerInstanceWithContext::initializeFromCC1Commandline(
-          *this, CWD, CC1CommandLine, DiagConsumer, std::move(OverlayFS),
-          Controller);
+          *this, CWD, CC1CommandLine, DiagConsumer, Overlay, Controller);
   if (!CIWC)
     return std::nullopt;
   return CIWC->computeModuleMapsForModules(ModuleNames);

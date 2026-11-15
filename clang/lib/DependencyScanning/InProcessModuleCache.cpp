@@ -301,6 +301,7 @@ public:
 
 class InProcessModuleCache : public ModuleCache {
   ModuleCacheEntries &Entries;
+  const std::function<bool()> IsAbandoned;
 
   // TODO: If we changed the InMemoryModuleCache API and relied on strict
   // context hash, we could probably create more efficient thread-safe
@@ -313,8 +314,10 @@ class InProcessModuleCache : public ModuleCache {
   }
 
 public:
-  InProcessModuleCache(ModuleCacheEntries &Entries, AtomicLineLogger &Logger)
-      : ModuleCache(Logger), Entries(Entries), InMemory(Logger) {}
+  InProcessModuleCache(ModuleCacheEntries &Entries, AtomicLineLogger &Logger,
+                       std::function<bool()> IsAbandoned)
+      : ModuleCache(Logger), Entries(Entries),
+        IsAbandoned(std::move(IsAbandoned)), InMemory(Logger) {}
 
   std::unique_ptr<llvm::AdvisoryLock> getLock(StringRef Filename) override {
     auto &Entry = getOrCreateEntry(Filename);
@@ -355,6 +358,8 @@ public:
   llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>>
   write(StringRef Path, std::unique_ptr<llvm::MemoryBuffer> Buffer, off_t &Size,
         time_t &ModTime) override {
+    if (IsAbandoned && IsAbandoned())
+      return std::make_error_code(std::errc::operation_canceled);
     ModuleCacheMapEntry &MapEntry = Entries.getOrCreateMapEntry(Path);
     ModuleCacheEntry &Entry = *MapEntry.second;
     std::lock_guard<std::mutex> Lock(Entry.Mutex);
@@ -404,6 +409,8 @@ public:
 
 std::shared_ptr<ModuleCache>
 dependencies::makeInProcessModuleCache(ModuleCacheEntries &Entries,
-                                       AtomicLineLogger &Logger) {
-  return std::make_shared<InProcessModuleCache>(Entries, Logger);
+                                       AtomicLineLogger &Logger,
+                                       std::function<bool()> IsAbandoned) {
+  return std::make_shared<InProcessModuleCache>(Entries, Logger,
+                                                std::move(IsAbandoned));
 }
