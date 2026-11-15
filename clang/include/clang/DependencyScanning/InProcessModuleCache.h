@@ -140,8 +140,11 @@ private:
   std::atomic<bool> AnyInvalidatedPaths = false;
 };
 
+/// \param IsAbandoned If set, PCMs are only written while it returns false.
+/// Once it returns true, writing fails and the PCMs get discarded.
 std::shared_ptr<ModuleCache>
-makeInProcessModuleCache(ModuleCacheEntries &Entries, AtomicLineLogger &Logger);
+makeInProcessModuleCache(ModuleCacheEntries &Entries, AtomicLineLogger &Logger,
+                         std::function<bool()> IsAbandoned = nullptr);
 
 } // namespace dependencies
 } // namespace clang

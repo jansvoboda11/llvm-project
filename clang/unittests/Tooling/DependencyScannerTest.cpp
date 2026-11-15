@@ -19,6 +19,7 @@
 #include "clang/Tooling/DependencyScanningTool.h"
 #include "clang/Tooling/Tooling.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/Path.h"
@@ -27,6 +28,8 @@
 #include "gtest/gtest.h"
 #include <algorithm>
 #include <atomic>
+#include <future>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -77,6 +80,94 @@ public:
 
 private:
   std::vector<std::string> &Deps;
+};
+
+/// An in-memory file system that counts the calls overlapping with others,
+/// which a file system that isn't thread-safe can't cope with, and the calls
+/// made after it has been closed.
+class ExclusiveAccessFS : public llvm::vfs::ProxyFileSystem {
+  IntrusiveRefCntPtr<llvm::vfs::InMemoryFileSystem> Files;
+  mutable std::atomic<bool> InUse = false;
+  std::atomic<bool> Closed = false;
+
+  template <typename Fn> auto use(Fn F) const {
+    if (Closed)
+      ++CallsAfterClose;
+    if (InUse.exchange(true))
+      ++Overlaps;
+    // Give other threads the chance to run into this call.
+    std::this_thread::yield();
+    auto Result = F();
+    InUse = false;
+    return Result;
+  }
+
+public:
+  mutable std::atomic<unsigned> Overlaps = 0;
+  mutable std::atomic<unsigned> CallsAfterClose = 0;
+
+  ExclusiveAccessFS()
+      : ExclusiveAccessFS(
+            llvm::makeIntrusiveRefCnt<llvm::vfs::InMemoryFileSystem>()) {}
+  explicit ExclusiveAccessFS(
+      IntrusiveRefCntPtr<llvm::vfs::InMemoryFileSystem> Files)
+      : ProxyFileSystem(Files), Files(Files) {}
+
+  void addFile(StringRef Path, StringRef Contents) {
+    Files->addFile(Path, 0, llvm::MemoryBuffer::getMemBufferCopy(Contents));
+  }
+
+  void close() { Closed = true; }
+
+  llvm::ErrorOr<llvm::vfs::Status> status(const Twine &Path) override {
+    return use([&] { return ProxyFileSystem::status(Path); });
+  }
+  llvm::ErrorOr<std::unique_ptr<llvm::vfs::File>>
+  openFileForRead(const Twine &Path) override {
+    return use([&] { return ProxyFileSystem::openFileForRead(Path); });
+  }
+  llvm::vfs::directory_iterator dir_begin(const Twine &Dir,
+                                          std::error_code &EC) override {
+    return use([&] { return ProxyFileSystem::dir_begin(Dir, EC); });
+  }
+  llvm::ErrorOr<std::string> getCurrentWorkingDirectory() const override {
+    return use([&] { return ProxyFileSystem::getCurrentWorkingDirectory(); });
+  }
+  std::error_code setCurrentWorkingDirectory(const Twine &Path) override {
+    return use(
+        [&] { return ProxyFileSystem::setCurrentWorkingDirectory(Path); });
+  }
+  std::error_code getRealPath(const Twine &Path,
+                              SmallVectorImpl<char> &Output) override {
+    return use([&] { return ProxyFileSystem::getRealPath(Path, Output); });
+  }
+  bool exists(const Twine &Path) override {
+    return use([&] { return ProxyFileSystem::exists(Path); });
+  }
+  std::error_code isLocal(const Twine &Path, bool &Result) override {
+    return use([&] { return ProxyFileSystem::isLocal(Path, Result); });
+  }
+};
+
+/// Forwards to another file system, calling a hook with the path of every
+/// file looked up or opened.
+class AccessHookFS : public llvm::vfs::ProxyFileSystem {
+  std::function<void(StringRef)> Hook;
+
+public:
+  AccessHookFS(IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS,
+               std::function<void(StringRef)> Hook)
+      : ProxyFileSystem(std::move(FS)), Hook(std::move(Hook)) {}
+
+  llvm::ErrorOr<llvm::vfs::Status> status(const Twine &Path) override {
+    Hook(Path.str());
+    return ProxyFileSystem::status(Path);
+  }
+  llvm::ErrorOr<std::unique_ptr<llvm::vfs::File>>
+  openFileForRead(const Twine &Path) override {
+    Hook(Path.str());
+    return ProxyFileSystem::openFileForRead(Path);
+  }
 };
 
 } // namespace
@@ -340,6 +431,263 @@ TEST(DependencyScanner, ScanDepsTUBufferOverlayReachesScan) {
   ASSERT_TRUE(Result.has_value());
   EXPECT_TRUE(llvm::any_of(Result->FileDeps,
                            [](StringRef F) { return F.contains("tu.c"); }));
+}
+
+// Modules compiled asynchronously run on a VFS of their own. It must expose
+// the same files as the VFS of the scan they are compiled for, including the
+// ones that only exist in the file system overlaid for that scan or in the
+// file system local to its worker. Neither of these needs to be thread-safe.
+TEST(DependencyScanner, AsyncModuleCompilesSeeOverlayAndLocalFS) {
+  SmallString<128> Root;
+  ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory("async-vfs-layers", Root));
+  auto Path = [&](StringRef Rel) {
+    SmallString<128> P(Root);
+    llvm::sys::path::append(P, Rel);
+    llvm::sys::path::native(P);
+    return std::string(P);
+  };
+  auto Write = [&](StringRef Rel, StringRef Contents) {
+    ASSERT_FALSE(llvm::sys::fs::create_directories(
+        llvm::sys::path::parent_path(Path(Rel))));
+    std::error_code EC;
+    llvm::raw_fd_ostream OS(Path(Rel), EC);
+    ASSERT_FALSE(EC);
+    OS << Contents;
+  };
+  Write("include/module.modulemap",
+        "module A { header \"a.h\" }\nmodule B { header \"b.h\" }\n");
+  Write("include/a.h", "#include \"from_overlay.h\"\n");
+  Write("include/b.h", "#include \"from_local.h\"\n");
+  Write("tu.c", "#include \"a.h\"\n#include \"b.h\"\n");
+
+  auto OverlayFS = llvm::makeIntrusiveRefCnt<ExclusiveAccessFS>();
+  OverlayFS->addFile(Path("include/from_overlay.h"), "void overlay(void);\n");
+
+  std::vector<std::string> CommandLine = {"clang",
+                                          "-fmodules",
+                                          "-fmodules-cache-path=" +
+                                              Path("cache"),
+                                          "-I" + Path("include"),
+                                          "-c",
+                                          "tu.c",
+                                          "-o",
+                                          "tu.o"};
+
+  for (bool Async : {false, true}) {
+    SCOPED_TRACE(Async ? "async" : "sync");
+    llvm::sys::fs::remove_directories(Path("cache"));
+    std::string LogPath = Path(Async ? "async.log" : "sync.log");
+
+    std::optional<TranslationUnitDeps> Result;
+    TextDiagnosticBuffer DiagConsumer;
+    std::atomic<unsigned> NumLocalFS = 0;
+    {
+      DependencyScanningServiceOptions Opts;
+      Opts.AsyncScanModules = Async;
+      Opts.AsyncScanModulesThreads = 2;
+      Opts.LogPath = LogPath;
+      DependencyScanningService Service(std::move(Opts));
+      DependencyScanningWorker Worker(Service, [&] {
+        ++NumLocalFS;
+        auto LocalFS =
+            llvm::makeIntrusiveRefCnt<llvm::vfs::InMemoryFileSystem>();
+        LocalFS->addFile(
+            Path("include/from_local.h"), 0,
+            llvm::MemoryBuffer::getMemBuffer("void local(void);\n"));
+        return LocalFS;
+      });
+
+      llvm::DenseSet<ModuleID> AlreadySeen;
+      FullDependencyConsumer Consumer(AlreadySeen);
+      auto LookupOutput = [&](const ModuleDeps &MD, ModuleOutputKind) {
+        return Path("out/" + MD.ID.ModuleName + ".pcm");
+      };
+      CallbackActionController Controller(LookupOutput);
+      ASSERT_TRUE(tooling::computeDependencies(Worker, Root, CommandLine,
+                                               Consumer, Controller,
+                                               DiagConsumer, OverlayFS));
+      Result = Consumer.takeTranslationUnitDeps();
+    }
+    EXPECT_EQ(DiagConsumer.getNumErrors(), 0u);
+
+    auto ModuleDependsOn = [&](StringRef Module, StringRef Filename) {
+      for (const ModuleDeps &MD : Result->ModuleGraph) {
+        if (MD.ID.ModuleName != Module)
+          continue;
+        bool Found = false;
+        MD.forEachFileDep([&](StringRef File) {
+          Found |= llvm::sys::path::filename(File) == Filename;
+        });
+        return Found;
+      }
+      return false;
+    };
+    ASSERT_EQ(Result->ModuleGraph.size(), 2u);
+    EXPECT_TRUE(ModuleDependsOn("A", "from_overlay.h"));
+    EXPECT_TRUE(ModuleDependsOn("B", "from_local.h"));
+
+    // The worker and each module compile get a local file system of their
+    // own.
+    EXPECT_EQ(NumLocalFS, Async ? 3u : 1u);
+    EXPECT_EQ(OverlayFS->Overlaps, 0u);
+
+    // Make sure the modules were in fact compiled asynchronously rather than
+    // by the scan on its own VFS.
+    auto Log = llvm::MemoryBuffer::getFile(LogPath);
+    ASSERT_TRUE(Log);
+    EXPECT_EQ((*Log)->getBuffer().count("pcm_compile: "), 2u);
+    EXPECT_EQ((*Log)->getBuffer().count("async pcm_compile: "),
+              Async ? 2u : 0u);
+  }
+
+  llvm::sys::fs::remove_directories(Root);
+}
+
+// The caller may modify or destroy the file system it overlaid for a scan as
+// soon as the scan returns, while modules discovered on behalf of the scan may
+// still be compiling. These compiles must not access the overlay anymore, nor
+// write PCMs whose contents could depend on it. They also must not keep later
+// scans from compiling the modules asynchronously.
+TEST(DependencyScanner, AsyncModuleCompilesLetGoOfOverlay) {
+  SmallString<128> Root;
+  ASSERT_FALSE(
+      llvm::sys::fs::createUniqueDirectory("async-overlay-gone", Root));
+  auto Path = [&](StringRef Rel) {
+    SmallString<128> P(Root);
+    llvm::sys::path::append(P, Rel);
+    llvm::sys::path::native(P);
+    return std::string(P);
+  };
+  auto Write = [&](StringRef Rel, StringRef Contents) {
+    ASSERT_FALSE(llvm::sys::fs::create_directories(
+        llvm::sys::path::parent_path(Path(Rel))));
+    std::error_code EC;
+    llvm::raw_fd_ostream OS(Path(Rel), EC);
+    ASSERT_FALSE(EC);
+    OS << Contents;
+  };
+  // Discovering the modules of tu.c enters c.h, which starts like a header
+  // with an include guard. The scan itself skips its contents, since module
+  // A defines X, so B only gets compiled speculatively.
+  Write("include/module.modulemap",
+        "module A { header \"a.h\" }\nmodule B { header \"b.h\" }\n");
+  Write("include/a.h", "#include \"a2.h\"\n#define X\n");
+  Write("include/a2.h", "#include \"from_overlay.h\"\n");
+  Write("include/c.h", "#ifndef X\n#include \"b.h\"\n#endif\n");
+  Write("include/b.h", "#include \"b2.h\"\n");
+  Write("include/b2.h", "void b(void);\n");
+  Write("tu.c", "#include \"a.h\"\n#include \"c.h\"\n");
+  Write("tu-b.c", "#include \"b.h\"\n");
+
+  // Keep the compile of B in the middle of reading b2.h until the first scan
+  // returned, and make sure it gets there before that.
+  std::promise<void> BReached, Release;
+  std::shared_future<void> BReachedFuture = BReached.get_future().share();
+  std::shared_future<void> ReleaseFuture = Release.get_future().share();
+  std::once_flag BReachedOnce;
+  bool Released = false;
+  llvm::scope_exit ReleaseOnExit([&] {
+    if (!Released)
+      Release.set_value();
+  });
+
+  std::string LogPath = Path("log.txt");
+  auto OverlayFS = llvm::makeIntrusiveRefCnt<ExclusiveAccessFS>();
+  OverlayFS->addFile(Path("include/from_overlay.h"), "void a(void);\n");
+  {
+    DependencyScanningServiceOptions Opts;
+    Opts.AsyncScanModules = true;
+    Opts.AsyncScanModulesThreads = 3;
+    Opts.LogPath = LogPath;
+    Opts.MakeVFS = [&] {
+      return llvm::makeIntrusiveRefCnt<AccessHookFS>(
+          llvm::vfs::createPhysicalFileSystem(), [&](StringRef File) {
+            StringRef Name = llvm::sys::path::filename(File);
+            if (Name == "a2.h") {
+              BReachedFuture.wait();
+            } else if (Name == "b2.h") {
+              std::call_once(BReachedOnce, [&] { BReached.set_value(); });
+              ReleaseFuture.wait();
+            }
+          });
+    };
+    DependencyScanningService Service(std::move(Opts));
+    DependencyScanningWorker Worker(Service);
+
+    auto Scan = [&](StringRef TU,
+                    IntrusiveRefCntPtr<llvm::vfs::FileSystem> OverlayFS) {
+      std::vector<std::string> CommandLine = {"clang",
+                                              "-fmodules",
+                                              "-fmodules-cache-path=" +
+                                                  Path("cache"),
+                                              "-I" + Path("include"),
+                                              "-c",
+                                              TU.str(),
+                                              "-o",
+                                              "tu.o"};
+      llvm::DenseSet<ModuleID> AlreadySeen;
+      FullDependencyConsumer Consumer(AlreadySeen);
+      auto LookupOutput = [&](const ModuleDeps &MD, ModuleOutputKind) {
+        return Path("out/" + MD.ID.ModuleName + ".pcm");
+      };
+      CallbackActionController Controller(LookupOutput);
+      TextDiagnosticBuffer DiagConsumer;
+      bool Success =
+          tooling::computeDependencies(Worker, Root, CommandLine, Consumer,
+                                       Controller, DiagConsumer, OverlayFS);
+      EXPECT_TRUE(Success);
+      EXPECT_EQ(DiagConsumer.getNumErrors(), 0u);
+      std::vector<std::string> Modules;
+      for (const ModuleDeps &MD :
+           Consumer.takeTranslationUnitDeps().ModuleGraph)
+        Modules.push_back(MD.ID.ModuleName);
+      return Modules;
+    };
+
+    EXPECT_EQ(Scan("tu.c", OverlayFS), std::vector<std::string>{"A"});
+    // The overlay is the caller's again.
+    EXPECT_EQ(OverlayFS->UseCount(), 1u);
+    OverlayFS->close();
+    OverlayFS->addFile(Path("include/b2.h"), "#error from the overlay\n");
+    Released = true;
+    Release.set_value();
+
+    // Wait for the compile of B to give up.
+    ModuleCacheEntries &Entries = Service.getModuleCacheEntries();
+    ModuleCacheEntry *BEntry = nullptr;
+    {
+      std::lock_guard<std::mutex> Lock(Entries.Mutex);
+      for (const auto &Entry : Entries.Map)
+        if (llvm::sys::path::filename(Entry.getKey()).starts_with("B-"))
+          BEntry = Entry.getValue().get();
+    }
+    ASSERT_TRUE(BEntry);
+    {
+      std::unique_lock<std::mutex> Lock(BEntry->Mutex);
+      ASSERT_TRUE(BEntry->CondVar.wait_for(Lock, std::chrono::minutes(1),
+                                           [&] { return !BEntry->Locked; }));
+    }
+
+    EXPECT_EQ(Scan("tu-b.c", nullptr), std::vector<std::string>{"B"});
+  }
+  EXPECT_EQ(OverlayFS->Overlaps, 0u);
+  EXPECT_EQ(OverlayFS->CallsAfterClose, 0u);
+
+  // B got compiled twice, asynchronously both times, but only the second
+  // compile wrote its PCM.
+  auto Log = llvm::MemoryBuffer::getFile(LogPath);
+  ASSERT_TRUE(Log);
+  SmallVector<StringRef> Lines;
+  (*Log)->getBuffer().split(Lines, '\n');
+  auto CountLines = [&](StringRef Event, StringRef File) {
+    return llvm::count_if(Lines, [&](StringRef Line) {
+      return Line.contains(Event) && Line.contains(File);
+    });
+  };
+  EXPECT_EQ(CountLines("async pcm_compile: ", "B-"), 2);
+  EXPECT_EQ(CountLines("pcm_write: ", "B-"), 1);
+
+  llvm::sys::fs::remove_directories(Root);
 }
 
 // Scans the same translation units from several threads, synchronously and

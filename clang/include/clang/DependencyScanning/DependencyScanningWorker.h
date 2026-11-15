@@ -21,6 +21,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBufferRef.h"
 #include "llvm/Support/VirtualFileSystem.h"
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -48,9 +49,18 @@ public:
   /// Construct a dependency scanning worker.
   ///
   /// @param Service The parent service. Must outlive the worker.
+  /// @param MakeLocalFS Creates the file system to resolve files through ahead
+  /// of (and without sharing the results with) the service-wide one. Each call
+  /// must return an instance nobody else uses, and all of them must expose
+  /// the same files. The worker calls it once for itself. When scanning
+  /// modules asynchronously, each module compile scheduled by its scans calls
+  /// it too, possibly concurrently from multiple threads and after the worker
+  /// is destroyed (but not after the service is). The function must therefore
+  /// be thread-safe, the instances it returns need not be.
   DependencyScanningWorker(
       DependencyScanningService &Service,
-      IntrusiveRefCntPtr<llvm::vfs::FileSystem> LocalFS = nullptr);
+      std::function<IntrusiveRefCntPtr<llvm::vfs::FileSystem>()> MakeLocalFS =
+          nullptr);
 
   ~DependencyScanningWorker();
 
@@ -119,6 +129,8 @@ private:
   /// This is the caching (and optionally dependency-directives-providing) VFS
   /// overlaid on top of the base VFS.
   IntrusiveRefCntPtr<DependencyScanningWorkerFilesystem> DepFS;
+  /// Creates the file system local to this worker, if any.
+  std::function<IntrusiveRefCntPtr<llvm::vfs::FileSystem>()> MakeLocalFS;
   /// The tracing VFS overlaid on top of the base VFS.
   IntrusiveRefCntPtr<llvm::vfs::TracingFileSystem> TracingFS;
 

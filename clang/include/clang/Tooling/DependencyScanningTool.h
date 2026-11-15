@@ -35,10 +35,12 @@ public:
   /// Construct a dependency scanning tool.
   ///
   /// \param Service The parent service. Must outlive the tool.
+  /// \param MakeLocalFS See \c DependencyScanningWorker.
   DependencyScanningTool(
       dependencies::DependencyScanningService &Service,
-      IntrusiveRefCntPtr<llvm::vfs::FileSystem> LocalFS = nullptr)
-      : Worker(Service, LocalFS) {}
+      std::function<IntrusiveRefCntPtr<llvm::vfs::FileSystem>()> MakeLocalFS =
+          nullptr)
+      : Worker(Service, std::move(MakeLocalFS)) {}
 
   /// Print out the dependency information into a string using the dependency
   /// file format that is specified in the options (-MD is the default) and
