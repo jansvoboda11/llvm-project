@@ -61,6 +61,8 @@ enum class ScanningOptimizations {
 
 #undef DSS_LAST_BITMASK_ENUM
 
+class AsyncModuleCompilePool;
+
 bool shouldCacheNegativeStatsDefault();
 
 /// \return true if failed stats for files with this name should be cached,
@@ -90,8 +92,17 @@ struct DependencyScanningServiceOptions {
   bool EagerLoadModules = false;
   /// Whether to trace VFS accesses during the scan.
   bool TraceVFS = false;
-  /// Whether to scan modules asynchronously.
+  /// Whether to scan modules asynchronously. The modules then get compiled on
+  /// threads owned by the service, possibly after the scan that needed them
+  /// returned. These compiles use clones of the scan's
+  /// \c DependencyActionController, which must stay valid until the service
+  /// is destroyed.
   bool AsyncScanModules = false;
+  /// The number of threads that get to compile modules asynchronously at the
+  /// same time, on top of the threads the workers are used from. Threads
+  /// blocked waiting for a module being compiled by another thread don't
+  /// count towards the limit. Zero means one per core.
+  unsigned AsyncScanModulesThreads = 0;
   /// The build session timestamp for validate-once-per-build-session logic.
   std::time_t BuildSessionTimestamp; // = std::chrono::system_clock::now();
   /// Whether to automatically flush the module cache from memory to disk. PCMs
@@ -112,21 +123,15 @@ struct DependencyScanningServiceOptions {
 /// is used by the individual dependency scanning workers.
 class DependencyScanningService {
 public:
-  explicit DependencyScanningService(DependencyScanningServiceOptions Opts)
-      : Opts(std::move(Opts)), Logger(this->Opts.LogPath) {
-    ModCacheEntries.ValidateAgainstInvalidatedPaths =
-        this->Opts.ValidateAgainstInvalidatedPaths;
-    if (this->Opts.FlushModuleCache)
-      ModCacheEntries.startBackgroundFlushing(Logger);
-  }
+  explicit DependencyScanningService(DependencyScanningServiceOptions Opts);
 
-  ~DependencyScanningService() {
-    if (Opts.FlushModuleCache) {
-      ModCacheEntries.stopBackgroundFlushing();
-      // TODO: Consider allowing clients to skip this to terminate ASAP.
-      ModCacheEntries.flushLeftovers(Logger);
-    }
-  }
+  ~DependencyScanningService();
+
+  /// Schedules the asynchronous compile of a module. The compile may outlive
+  /// the scan that scheduled it (other scans are likely to need the module
+  /// as well), but not the service: compiles that have not started by the
+  /// time the service gets destroyed are dropped, the rest is waited for.
+  void scheduleAsyncModuleCompile(std::function<void()> Compile);
 
   const DependencyScanningServiceOptions &getOpts() const { return Opts; }
 
@@ -162,6 +167,8 @@ private:
   ModuleCacheEntries ModCacheEntries;
   /// The logger of dependency scanning actions.
   AtomicLineLogger Logger;
+  /// The threads compiling modules asynchronously.
+  std::unique_ptr<AsyncModuleCompilePool> AsyncCompilePool;
 };
 
 } // end namespace dependencies

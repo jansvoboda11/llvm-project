@@ -9,6 +9,7 @@
 #include "clang/DependencyScanning/InProcessModuleCache.h"
 
 #include "clang/Basic/AtomicLineLogger.h"
+#include "clang/Basic/Stack.h"
 #include "clang/Serialization/InMemoryModuleCache.h"
 #include "clang/Serialization/ModuleCache.h"
 #include "llvm/Support/AdvisoryLock.h"
@@ -18,6 +19,7 @@
 #include "llvm/Support/IOSandbox.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/ProgramStack.h"
 
 using namespace clang;
 using namespace dependencies;
@@ -58,6 +60,50 @@ bool ModuleCacheEntries::isBuilt(StringRef Filename) {
   std::lock_guard<std::mutex> Lock(Entry->Mutex);
   return Entry->State == ModuleCacheEntry::S_Written ||
          Entry->State == ModuleCacheEntry::S_Flushed;
+}
+
+ModuleCacheMapEntry &
+ModuleCacheEntries::getOrCreateMapEntry(StringRef Filename) {
+  std::lock_guard<std::mutex> Lock(Mutex);
+  auto &MapEntry = *Map.try_emplace(Filename).first;
+  if (!MapEntry.second)
+    MapEntry.second = std::make_unique<ModuleCacheEntry>();
+  return MapEntry;
+}
+
+/// Takes the build of \p Entry that has not started yet, if any.
+static llvm::unique_function<void()>
+takePendingBuild(ModuleCacheEntry &Entry,
+                 const std::unique_lock<std::mutex> &EntryLock) {
+  assert(EntryLock.owns_lock());
+  llvm::unique_function<void()> Build = std::move(Entry.PendingBuild);
+  Entry.PendingBuild = nullptr;
+  return Build;
+}
+
+std::function<void()>
+ModuleCacheEntries::deferBuild(StringRef Filename,
+                               llvm::unique_function<void()> Build) {
+  ModuleCacheEntry &Entry = getOrCreateEntry(Filename);
+  {
+    std::lock_guard<std::mutex> Lock(Entry.Mutex);
+    assert(Entry.Locked && "Deferred build must own the lock");
+    assert(!Entry.PendingBuild && "PCM already has a deferred build");
+    Entry.PendingBuild = std::move(Build);
+  }
+  // Whoever started waiting for the lock already gets to run the build.
+  Entry.CondVar.notify_all();
+
+  return [this, &Entry] {
+    llvm::unique_function<void()> Build;
+    {
+      std::unique_lock<std::mutex> Lock(Entry.Mutex);
+      Build = takePendingBuild(Entry, Lock);
+    }
+    if (Build && !DeferredBuildsCancelled)
+      Build();
+    // The build (and the lock it owns) gets destroyed here.
+  };
 }
 
 ModuleCacheEntries::~ModuleCacheEntries() {
@@ -163,11 +209,13 @@ public:
 };
 
 class ReaderWriterLock : public llvm::AdvisoryLock {
+  ModuleCacheEntries &Entries;
   ModuleCacheEntry &Entry;
   std::optional<unsigned> OwnedGeneration;
 
 public:
-  ReaderWriterLock(ModuleCacheEntry &Entry) : Entry(Entry) {}
+  ReaderWriterLock(ModuleCacheEntries &Entries, ModuleCacheEntry &Entry)
+      : Entries(Entries), Entry(Entry) {}
 
   Expected<bool> tryLock() override {
     std::lock_guard<std::mutex> Lock(Entry.Mutex);
@@ -181,15 +229,45 @@ public:
   llvm::WaitForUnlockResult
   waitForUnlockFor(std::chrono::seconds MaxSeconds) override {
     assert(!OwnedGeneration);
+    auto Deadline = std::chrono::steady_clock::now() + MaxSeconds;
     std::unique_lock<std::mutex> Lock(Entry.Mutex);
     unsigned CurrentGeneration = Entry.Generation;
-    bool Success = Entry.CondVar.wait_for(Lock, MaxSeconds, [&] {
-      // We check not only Locked, but also Generation to break the wait in case
-      // of unsafeUnlock() and successful tryLock().
+    // We check not only Locked, but also Generation to break the wait in case
+    // of unsafeUnlock() and successful tryLock().
+    auto IsUnlocked = [&] {
       return !Entry.Locked || Entry.Generation != CurrentGeneration;
-    });
-    return Success ? llvm::WaitForUnlockResult::Success
-                   : llvm::WaitForUnlockResult::Timeout;
+    };
+    while (true) {
+      // The owner of the lock has been scheduled, but did not start yet.
+      // Don't wait for a thread to pick it up, run it here.
+      if (auto Build = takePendingBuild(Entry, Lock)) {
+        Lock.unlock();
+        if (!Entries.areDeferredBuildsCancelled()) {
+          // This is typically called from within a compile that has used up
+          // an unknown amount of stack. Give the build a fresh one.
+          llvm::runOnNewStack(DesiredStackSize, [&] {
+            noteBottomOfStack(/*ForceSet=*/true);
+            Build();
+          });
+        }
+        // Destroying the build releases the lock.
+        Build = nullptr;
+        // Only time spent waiting for someone else counts towards the timeout.
+        Deadline = std::chrono::steady_clock::now() + MaxSeconds;
+        Lock.lock();
+        continue;
+      }
+      if (IsUnlocked())
+        return llvm::WaitForUnlockResult::Success;
+      if (Entries.OnWaitingForLock)
+        Entries.OnWaitingForLock(true);
+      bool Woken = Entry.CondVar.wait_until(
+          Lock, Deadline, [&] { return IsUnlocked() || Entry.PendingBuild; });
+      if (Entries.OnWaitingForLock)
+        Entries.OnWaitingForLock(false);
+      if (!Woken)
+        return llvm::WaitForUnlockResult::Timeout;
+    }
   }
 
   std::error_code unsafeUnlock() override {
@@ -225,16 +303,8 @@ class InProcessModuleCache : public ModuleCache {
   // recreated for each translation unit.
   InMemoryModuleCache InMemory;
 
-  ModuleCacheMapEntry &getOrCreateMapEntry(StringRef Filename) {
-    std::lock_guard<std::mutex> Lock(Entries.Mutex);
-    auto &MapEntry = *Entries.Map.try_emplace(Filename).first;
-    if (!MapEntry.second)
-      MapEntry.second = std::make_unique<ModuleCacheEntry>();
-    return MapEntry;
-  }
-
   ModuleCacheEntry &getOrCreateEntry(StringRef Filename) {
-    return *getOrCreateMapEntry(Filename).second;
+    return Entries.getOrCreateEntry(Filename);
   }
 
 public:
@@ -243,7 +313,7 @@ public:
 
   std::unique_ptr<llvm::AdvisoryLock> getLock(StringRef Filename) override {
     auto &Entry = getOrCreateEntry(Filename);
-    return std::make_unique<ReaderWriterLock>(Entry);
+    return std::make_unique<ReaderWriterLock>(Entries, Entry);
   }
 
   std::time_t getModuleTimestamp(StringRef Filename) override {
@@ -280,7 +350,7 @@ public:
   llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>>
   write(StringRef Path, std::unique_ptr<llvm::MemoryBuffer> Buffer, off_t &Size,
         time_t &ModTime) override {
-    ModuleCacheMapEntry &MapEntry = getOrCreateMapEntry(Path);
+    ModuleCacheMapEntry &MapEntry = Entries.getOrCreateMapEntry(Path);
     ModuleCacheEntry &Entry = *MapEntry.second;
     std::lock_guard<std::mutex> Lock(Entry.Mutex);
     Logger.log() << "pcm_write: " << Path;

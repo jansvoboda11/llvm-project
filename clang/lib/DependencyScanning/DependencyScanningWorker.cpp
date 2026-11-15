@@ -10,7 +10,6 @@
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/DiagnosticFrontend.h"
 #include "clang/Basic/DiagnosticSerialization.h"
-#include "clang/Basic/Stack.h"
 #include "clang/DependencyScanning/DependencyActionController.h"
 #include "clang/DependencyScanning/DependencyConsumer.h"
 #include "clang/DependencyScanning/DependencyScanningFilesystem.h"
@@ -25,7 +24,6 @@
 #include "llvm/Support/AdvisoryLock.h"
 #include "llvm/Support/CrashRecoveryContext.h"
 #include "llvm/Support/VirtualFileSystem.h"
-#include "llvm/Support/thread.h"
 #include "llvm/TargetParser/Host.h"
 #include <mutex>
 
@@ -513,45 +511,13 @@ initializeScanInstanceDependencyCollector(
 }
 
 namespace {
-/// Manages (and terminates) the asynchronous compilation of modules.
-class AsyncModuleCompiles {
-  std::mutex Mutex;
-  bool Stop = false;
-  // FIXME: Have the service own a thread pool and use that instead.
-  std::vector<llvm::thread> Compiles;
-
-public:
-  /// Registers the module compilation, unless this instance is about to be
-  /// destroyed.
-  void add(llvm::unique_function<void()> Compile) {
-    std::lock_guard<std::mutex> Lock(Mutex);
-    if (!Stop)
-      Compiles.emplace_back(std::optional<unsigned>(DesiredStackSize),
-                            [Compile = std::move(Compile)]() mutable {
-                              noteBottomOfStack(/*ForceSet=*/true);
-                              Compile();
-                            });
-  }
-
-  ~AsyncModuleCompiles() {
-    {
-      std::lock_guard<std::mutex> Lock(Mutex);
-      Stop = true;
-    }
-    for (llvm::thread &Compile : Compiles)
-      Compile.join();
-  }
-};
-
 struct SingleModuleWithAsyncModuleCompiles : PreprocessOnlyAction {
   DependencyScanningService &Service;
   DependencyActionController &Controller;
-  AsyncModuleCompiles &Compiles;
 
   SingleModuleWithAsyncModuleCompiles(DependencyScanningService &Service,
-                                      DependencyActionController &Controller,
-                                      AsyncModuleCompiles &Compiles)
-      : Service(Service), Controller(Controller), Compiles(Compiles) {}
+                                      DependencyActionController &Controller)
+      : Service(Service), Controller(Controller) {}
 
   bool BeginSourceFileAction(CompilerInstance &CI) override;
 };
@@ -561,12 +527,10 @@ struct SingleModuleWithAsyncModuleCompiles : PreprocessOnlyAction {
 struct SingleTUWithAsyncModuleCompiles : PreprocessOnlyAction {
   DependencyScanningService &Service;
   DependencyActionController &Controller;
-  AsyncModuleCompiles &Compiles;
 
   SingleTUWithAsyncModuleCompiles(DependencyScanningService &Service,
-                                  DependencyActionController &Controller,
-                                  AsyncModuleCompiles &Compiles)
-      : Service(Service), Controller(Controller), Compiles(Compiles) {}
+                                  DependencyActionController &Controller)
+      : Service(Service), Controller(Controller) {}
 
   bool BeginSourceFileAction(CompilerInstance &CI) override;
 };
@@ -577,12 +541,10 @@ struct AsyncModuleCompile : PPCallbacks {
   CompilerInstance &CI;
   DependencyScanningService &Service;
   DependencyActionController &Controller;
-  AsyncModuleCompiles &Compiles;
 
   AsyncModuleCompile(CompilerInstance &CI, DependencyScanningService &Service,
-                     DependencyActionController &Controller,
-                     AsyncModuleCompiles &Compiles)
-      : CI(CI), Service(Service), Controller(Controller), Compiles(Compiles) {}
+                     DependencyActionController &Controller)
+      : CI(CI), Service(Service), Controller(Controller) {}
 
   void moduleLoadSkipped(Module *M) override {
     M = M->getTopLevelModule();
@@ -668,45 +630,54 @@ struct AsyncModuleCompile : PPCallbacks {
     auto ModController = Controller.clone();
 
     // Note: This lock belongs to a module cache that might not outlive the
-    // thread. This works, because the in-process lock only refers to an object
-    // managed by the service, which does outlive the thread.
-    Compiles.add([Lock = std::move(Lock), ModCI1 = std::move(ModCI1),
-                  ModCI2 = std::move(ModCI2), DC = std::move(DC),
-                  PrescanDC = std::move(PrescanDC),
-                  ModController = std::move(ModController), Service = &Service,
-                  Compiles = &Compiles,
-                  ModuleName = M->getTopLevelModuleName().str(),
-                  PCMPath = ModuleFileName.str().str()]() mutable {
-      llvm::CrashRecoveryContext CRC;
-      (void)CRC.RunSafely([&] {
-        // Quickly discovers and compiles modules for the real scan below.
-        SingleModuleWithAsyncModuleCompiles Action1(*Service, *ModController,
-                                                    *Compiles);
-        (void)ModCI1->ExecuteAction(Action1);
-        // The instance holds on to everything it loaded. Nothing needs it
-        // anymore, and the compile is about to load its own.
-        ModCI1.reset();
-        // The real scan below. This goes through the same steps as the
-        // synchronous implicit build in CompilerInstance: the PCM is handed
-        // to the module cache (as opposed to being written to disk behind
-        // its back) and gets its timestamp updated, so that other scans can
-        // tell it has been built during this session.
-        ModCI2->getPreprocessorOpts().SingleModuleParseMode = false;
-        ModuleCache &ModCache = ModCI2->getModuleCache();
-        ModCache.getLogger().log() << "async pcm_compile: " << PCMPath;
-        std::unique_ptr<llvm::MemoryBuffer> PCM =
-            CompilerInstance::executeModuleCompile(*ModCI2, ModuleName,
-                                                   PCMPath);
-        if (!PCM)
-          return;
-        off_t Size;
-        time_t ModTime;
-        if (!ModCache.write(PCMPath, std::move(PCM), Size, ModTime))
-          return;
-        if (ModCI2->getHeaderSearchOpts().ModulesValidateOncePerBuildSession)
-          ModCache.updateModuleTimestamp(PCMPath);
-      });
-    });
+    // compile. This works, because the in-process lock only refers to objects
+    // managed by the service, which does outlive the compile.
+    //
+    // The lock is acquired now (as opposed to when the compile starts) so
+    // that nobody else starts compiling the module in the meantime. Whoever
+    // ends up waiting for it before the compile starts runs the compile in
+    // place.
+    llvm::unique_function<void()> Compile =
+        [Lock = std::move(Lock), ModCI1 = std::move(ModCI1),
+         ModCI2 = std::move(ModCI2), DC = std::move(DC),
+         PrescanDC = std::move(PrescanDC),
+         ModController = std::move(ModController), Service = &Service,
+         ModuleName = M->getTopLevelModuleName().str(),
+         PCMPath = ModuleFileName.str().str()]() mutable {
+          llvm::CrashRecoveryContext CRC;
+          (void)CRC.RunSafely([&] {
+            // Quickly discovers and compiles modules for the real scan below.
+            SingleModuleWithAsyncModuleCompiles Action1(*Service,
+                                                        *ModController);
+            (void)ModCI1->ExecuteAction(Action1);
+            // The instance holds on to everything it loaded. Nothing needs it
+            // anymore, and the compile is about to load its own.
+            ModCI1.reset();
+            // The real scan below. This goes through the same steps as the
+            // synchronous implicit build in CompilerInstance: the PCM is handed
+            // to the module cache (as opposed to being written to disk behind
+            // its back) and gets its timestamp updated, so that other scans can
+            // tell it has been built during this session.
+            ModCI2->getPreprocessorOpts().SingleModuleParseMode = false;
+            ModuleCache &ModCache = ModCI2->getModuleCache();
+            ModCache.getLogger().log() << "async pcm_compile: " << PCMPath;
+            std::unique_ptr<llvm::MemoryBuffer> PCM =
+                CompilerInstance::executeModuleCompile(*ModCI2, ModuleName,
+                                                       PCMPath);
+            if (!PCM)
+              return;
+            off_t Size;
+            time_t ModTime;
+            if (!ModCache.write(PCMPath, std::move(PCM), Size, ModTime))
+              return;
+            if (ModCI2->getHeaderSearchOpts()
+                    .ModulesValidateOncePerBuildSession)
+              ModCache.updateModuleTimestamp(PCMPath);
+          });
+        };
+    Service.scheduleAsyncModuleCompile(
+        Service.getModuleCacheEntries().deferBuild(ModuleFileName,
+                                                   std::move(Compile)));
   }
 };
 
@@ -714,7 +685,7 @@ bool SingleModuleWithAsyncModuleCompiles::BeginSourceFileAction(
     CompilerInstance &CI) {
   CI.getInvocation().getPreprocessorOpts().SingleModuleParseMode = true;
   CI.getPreprocessor().addPPCallbacks(
-      std::make_unique<AsyncModuleCompile>(CI, Service, Controller, Compiles));
+      std::make_unique<AsyncModuleCompile>(CI, Service, Controller));
   return true;
 }
 
@@ -722,16 +693,15 @@ bool SingleTUWithAsyncModuleCompiles::BeginSourceFileAction(
     CompilerInstance &CI) {
   CI.getInvocation().getPreprocessorOpts().SingleModuleParseMode = true;
   CI.getPreprocessor().addPPCallbacks(
-      std::make_unique<AsyncModuleCompile>(CI, Service, Controller, Compiles));
+      std::make_unique<AsyncModuleCompile>(CI, Service, Controller));
   return true;
 }
 } // namespace
 
 static void runTUModulePrescan(CompilerInstance &PrescanCI,
                                DependencyScanningService &Service,
-                               DependencyActionController &Controller,
-                               AsyncModuleCompiles &Compiles) {
-  SingleTUWithAsyncModuleCompiles Action(Service, Controller, Compiles);
+                               DependencyActionController &Controller) {
+  SingleTUWithAsyncModuleCompiles Action(Service, Controller);
   (void)PrescanCI.ExecuteAction(Action);
 }
 
@@ -892,8 +862,7 @@ class CompilerInstanceWithContext {
     return CI.createTarget();
   }
 
-  void prescanModulesAsync(AsyncModuleCompiles &Compiles,
-                           DependencyActionController &Controller) {
+  void prescanModulesAsync(DependencyActionController &Controller) {
     auto ModCache = makeInProcessModuleCache(
         Worker.Service.getModuleCacheEntries(), Worker.Service.getLogger());
     CompilerInstance PrescanCI(
@@ -911,7 +880,7 @@ class CompilerInstanceWithContext {
     if (PrescanCI.getFrontendOpts().ProgramAction == frontend::GeneratePCH)
       PrescanCI.getLangOpts().CompilingPCH = true;
 
-    runTUModulePrescan(PrescanCI, Worker.Service, Controller, Compiles);
+    runTUModulePrescan(PrescanCI, Worker.Service, Controller);
   }
 
   /// Whether modules can be compiled asynchronously on behalf of this scan.
@@ -1079,11 +1048,8 @@ public:
     assert(CIPtr && "CIPtr must be initialized before calling this method");
     auto &CI = *CIPtr;
 
-    std::optional<AsyncModuleCompiles> AsyncCompiles;
-    if (canPrescanModulesAsync()) {
-      AsyncCompiles.emplace();
-      prescanModulesAsync(*AsyncCompiles, Controller);
-    }
+    if (canPrescanModulesAsync())
+      prescanModulesAsync(Controller);
 
     auto MDC = initializeScanInstanceDependencyCollector(
         CI, std::make_unique<DependencyOutputOptions>(*OutputOpts),
