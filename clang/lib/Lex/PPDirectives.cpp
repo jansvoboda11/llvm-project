@@ -3519,6 +3519,7 @@ void Preprocessor::HandleIfdefDirective(Token &Result,
   auto MD = getMacroDefinition(MII);
   MacroInfo *MI = MD.getMacroInfo();
 
+  bool MaybeIncludeGuard = false;
   if (CurLexer->getConditionalStackDepth() == 0) {
     // If the start of a top-level #ifdef and if the macro is not defined,
     // inform MIOpt that this might be the start of a proper include guard.
@@ -3526,6 +3527,7 @@ void Preprocessor::HandleIfdefDirective(Token &Result,
     // handle.
     if (!ReadAnyTokensBeforeDirective && !MI) {
       assert(isIfndef && "#ifdef shouldn't reach here");
+      MaybeIncludeGuard = true;
       CurLexer->MIOpt.EnterTopLevelIfndef(MII, MacroNameTok.getLocation());
     } else
       CurLexer->MIOpt.EnterTopLevelConditional();
@@ -3544,7 +3546,8 @@ void Preprocessor::HandleIfdefDirective(Token &Result,
 
   const bool IsMacroUndefined = !MI;
   EnterConditionalBlock(HashToken.getLocation(), DirectiveTok.getLocation(),
-                        IsMacroUndefined == isIfndef, IsMacroUndefined);
+                        IsMacroUndefined == isIfndef, IsMacroUndefined,
+                        MaybeIncludeGuard);
 }
 
 /// HandleIfDirective - Implements the \#if directive.
@@ -3566,11 +3569,13 @@ void Preprocessor::HandleIfDirective(Token &IfToken,
 
   // If this condition is equivalent to #ifndef X, and if this is the first
   // directive seen, handle it for the multiple-include optimization.
+  bool MaybeIncludeGuard = false;
   if (CurLexer->getConditionalStackDepth() == 0) {
-    if (!ReadAnyTokensBeforeDirective && IfNDefMacroInfo && ConditionalTrue)
+    if (!ReadAnyTokensBeforeDirective && IfNDefMacroInfo && ConditionalTrue) {
+      MaybeIncludeGuard = true;
       CurLexer->MIOpt.EnterTopLevelIfndef(IfNDefMacroInfo,
                                           IfNDefMacro.getLoc());
-    else
+    } else
       CurLexer->MIOpt.EnterTopLevelConditional();
   }
 
@@ -3580,14 +3585,16 @@ void Preprocessor::HandleIfDirective(Token &IfToken,
         (ConditionalTrue ? PPCallbacks::CVK_True : PPCallbacks::CVK_False));
 
   EnterConditionalBlock(HashToken.getLocation(), IfToken.getLocation(),
-                        ConditionalTrue, DER.IncludedUndefinedIds);
+                        ConditionalTrue, DER.IncludedUndefinedIds,
+                        MaybeIncludeGuard);
 }
 
 /// Decide whether to enter or skip the first branch of a conditional.
 void Preprocessor::EnterConditionalBlock(SourceLocation HashLoc,
                                          SourceLocation IfLoc,
                                          bool ConditionalTrue,
-                                         bool HasUndefinedIds) {
+                                         bool HasUndefinedIds,
+                                         bool MaybeIncludeGuard) {
   bool RetainExcludedCB = PPOpts.RetainExcludedConditionalBlocks &&
                           getSourceManager().isInMainFile(IfLoc);
 
@@ -3598,10 +3605,17 @@ void Preprocessor::EnterConditionalBlock(SourceLocation HashLoc,
     // parsed too.
     CurLexer->pushConditionalLevel(IfLoc, /*WasSkipping=*/false,
                                    /*FoundNonSkip=*/false, /*FoundElse=*/false);
-  } else if (PPOpts.SingleModuleParseMode && HasUndefinedIds) {
+  } else if (PPOpts.SingleModuleParseMode && HasUndefinedIds &&
+             !MaybeIncludeGuard) {
     // In 'single-module-parse mode' undefined identifiers trigger skipping of
     // all the directive blocks. We lie here and set FoundNonSkipPortion so that
     // even any #else blocks get skipped.
+    //
+    // The exception is a file starting with what looks like its include guard.
+    // The guard macro can only be defined by a skipped module import if that
+    // module textually included this very file, in which case processing it
+    // once more merely repeats what the module did. Skipping it would hide
+    // the whole contents of virtually every guarded header.
     SkipExcludedConditionalBlock(HashLoc, IfLoc,
                                  /*FoundNonSkipPortion=*/true,
                                  /*FoundElse=*/false);
