@@ -3521,6 +3521,7 @@ void Preprocessor::HandleIfdefDirective(Token &Result,
   auto MD = getMacroDefinition(MII);
   MacroInfo *MI = MD.getMacroInfo();
 
+  bool MaybeIncludeGuard = false;
   if (CurPPLexer->getConditionalStackDepth() == 0) {
     // If the start of a top-level #ifdef and if the macro is not defined,
     // inform MIOpt that this might be the start of a proper include guard.
@@ -3528,6 +3529,7 @@ void Preprocessor::HandleIfdefDirective(Token &Result,
     // handle.
     if (!ReadAnyTokensBeforeDirective && !MI) {
       assert(isIfndef && "#ifdef shouldn't reach here");
+      MaybeIncludeGuard = true;
       CurPPLexer->MIOpt.EnterTopLevelIfndef(MII, MacroNameTok.getLocation());
     } else
       CurPPLexer->MIOpt.EnterTopLevelConditional();
@@ -3554,10 +3556,16 @@ void Preprocessor::HandleIfdefDirective(Token &Result,
     CurPPLexer->pushConditionalLevel(DirectiveTok.getLocation(),
                                      /*wasskip*/false, /*foundnonskip*/false,
                                      /*foundelse*/false);
-  } else if (PPOpts.SingleModuleParseMode && !MI) {
+  } else if (PPOpts.SingleModuleParseMode && !MI && !MaybeIncludeGuard) {
     // In 'single-module-parse mode' undefined identifiers trigger skipping of
     // all the directive blocks. We lie here and set FoundNonSkipPortion so that
     // even any \#else blocks get skipped.
+    //
+    // The exception is a file starting with what looks like its include guard.
+    // The guard macro can only be defined by a skipped module import if that
+    // module textually included this very file, in which case processing it
+    // once more merely repeats what the module did. Skipping it would hide
+    // the whole contents of virtually every guarded header.
     SkipExcludedConditionalBlock(
         HashToken.getLocation(), DirectiveTok.getLocation(),
         /*FoundNonSkipPortion=*/true, /*FoundElse=*/false);
@@ -3594,11 +3602,13 @@ void Preprocessor::HandleIfDirective(Token &IfToken,
 
   // If this condition is equivalent to #ifndef X, and if this is the first
   // directive seen, handle it for the multiple-include optimization.
+  bool MaybeIncludeGuard = false;
   if (CurPPLexer->getConditionalStackDepth() == 0) {
-    if (!ReadAnyTokensBeforeDirective && IfNDefMacroInfo && ConditionalTrue)
+    if (!ReadAnyTokensBeforeDirective && IfNDefMacroInfo && ConditionalTrue) {
+      MaybeIncludeGuard = true;
       CurPPLexer->MIOpt.EnterTopLevelIfndef(IfNDefMacroInfo,
                                             IfNDefMacro.getLoc());
-    else
+    } else
       CurPPLexer->MIOpt.EnterTopLevelConditional();
   }
 
@@ -3616,10 +3626,12 @@ void Preprocessor::HandleIfDirective(Token &IfToken,
     // the directive blocks.
     CurPPLexer->pushConditionalLevel(IfToken.getLocation(), /*wasskip*/false,
                                      /*foundnonskip*/false, /*foundelse*/false);
-  } else if (PPOpts.SingleModuleParseMode && DER.IncludedUndefinedIds) {
+  } else if (PPOpts.SingleModuleParseMode && DER.IncludedUndefinedIds &&
+             !MaybeIncludeGuard) {
     // In 'single-module-parse mode' undefined identifiers trigger skipping of
     // all the directive blocks. We lie here and set FoundNonSkipPortion so that
-    // even any \#else blocks get skipped.
+    // even any \#else blocks get skipped. Like for \#ifndef, what looks like
+    // the include guard of the file is exempt.
     SkipExcludedConditionalBlock(HashToken.getLocation(), IfToken.getLocation(),
                                  /*FoundNonSkipPortion=*/true,
                                  /*FoundElse=*/false);
