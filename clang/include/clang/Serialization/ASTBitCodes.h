@@ -754,6 +754,11 @@ enum ASTRecordTypes {
 
   /// Record code for the OpenMP 'requires' directives seen in the TU.
   OMP_REQUIRES_DECLS = 81,
+
+  /// Record that encodes the exports and flags of each submodule, so that
+  /// visibility can be propagated without deserializing submodules.
+  /// See \c ASTWriter::WriteSubmoduleVisibilityGraph() for the format.
+  SUBMODULE_VISIBILITY_GRAPH = 82,
 };
 
 /// Record types used within a source manager block.
@@ -818,6 +823,17 @@ enum PreprocessorDetailRecordTypes {
   /// Describes an inclusion directive within the preprocessing
   /// record.
   PPD_INCLUSION_DIRECTIVE = 2
+};
+
+/// Flags of a submodule in the \c SUBMODULE_VISIBILITY_GRAPH record.
+enum SubmoduleVisibilityGraphFlags {
+  /// The submodule is explicit.
+  SUBMODULE_VISIBILITY_EXPLICIT = 0x1,
+
+  /// Propagating visibility through the submodule requires deserializing it,
+  /// because it may be unimportable (it or one of its ancestors other than the
+  /// top-level module has requirements), or because it has conflicts.
+  SUBMODULE_VISIBILITY_NEEDS_DESERIALIZATION = 0x2,
 };
 
 /// Record types used within a submodule description block.

@@ -571,7 +571,8 @@ public:
   /// \param IsExplicit Whether this is an explicit submodule.
   ///
   /// \returns The found or newly-created module, along with a boolean value
-  /// that will be true if the module is newly-created.
+  /// that will be true if the module is newly-created. A submodule of an AST
+  /// file is deserialized rather than created anew.
   std::pair<Module *, bool> findOrCreateModule(StringRef Name, Module *Parent,
                                                bool IsFramework,
                                                bool IsExplicit);
@@ -584,8 +585,19 @@ public:
   /// Create new submodule, assuming it does not exist. This function can only
   /// be called when it is guaranteed that this submodule does not exist yet.
   /// The parameters have same semantics as \c ModuleMap::findOrCreateModule.
+  /// The module gets the given \p VisibilityID (reserved via
+  /// \c reserveVisibilityIDs()), or a fresh one.
   Module *createModule(StringRef Name, Module *Parent, bool IsFramework,
-                       bool IsExplicit);
+                       bool IsExplicit,
+                       std::optional<unsigned> VisibilityID = std::nullopt);
+
+  /// Reserve a contiguous range of \p N visibility IDs, e.g. for submodules of
+  /// an AST file that get deserialized lazily. Returns the first one.
+  unsigned reserveVisibilityIDs(unsigned N) {
+    unsigned First = NumCreatedModules;
+    NumCreatedModules += N;
+    return First;
+  }
 
   /// Create a global module fragment for a C++ module unit.
   ///

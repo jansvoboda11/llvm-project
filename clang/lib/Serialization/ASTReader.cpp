@@ -3877,6 +3877,7 @@ llvm::Error ASTReader::ReadASTBlock(ModuleFile &F,
       case IMPORTED_MODULES:
       case MACRO_OFFSET:
       case SUBMODULE_METADATA:
+      case SUBMODULE_VISIBILITY_GRAPH:
         break;
       default:
         continue;
@@ -3924,10 +3925,33 @@ llvm::Error ASTReader::ReadASTBlock(ModuleFile &F,
       } else {
         // If we didn't know this module, we loaded it transitively. Deserialize
         // just the top-level module to register it with ModuleMap, but load the
-        // rest lazily.
+        // rest lazily. Reserve visibility IDs for all submodules so that
+        // visibility can be propagated without deserializing them.
+        ModuleMap &ModMap = PP.getHeaderSearchInfo().getModuleMap();
+        F.HasReservedVisibilityIDs = true;
+        F.BaseVisibilityID = ModMap.reserveVisibilityIDs(F.LocalNumSubmodules);
         ReadSubmodule(F.LocalTopLevelSubmoduleID);
       }
 
+      break;
+    }
+
+    case SUBMODULE_VISIBILITY_GRAPH: {
+      // See ASTWriter::WriteSubmoduleVisibilityGraph() for the format. The
+      // graph only allows avoiding deserialization, so ignore it if it's
+      // malformed instead of failing.
+      using Word = llvm::support::ulittle32_t;
+      if (Record.size() != 1 || Record[0] != F.LocalNumSubmodules ||
+          Blob.size() % sizeof(Word) != 0 ||
+          Blob.size() / sizeof(Word) < uint64_t(F.LocalNumSubmodules) + 1)
+        break;
+      const Word *Offsets = reinterpret_cast<const Word *>(Blob.data());
+      const Word *Entries = Offsets + F.LocalNumSubmodules + 1;
+      if (Offsets[F.LocalNumSubmodules] !=
+          Blob.size() / sizeof(Word) - F.LocalNumSubmodules - 1)
+        break;
+      F.SubmoduleVisibilityGraphOffsets = Offsets;
+      F.SubmoduleVisibilityGraph = Entries;
       break;
     }
 
@@ -4991,44 +5015,62 @@ void ASTReader::makeNamesVisible(const HiddenNames &Names, Module *Owner) {
 void ASTReader::makeModuleVisible(Module *Mod,
                                   Module::NameVisibilityKind NameVisibility,
                                   SourceLocation ImportLoc) {
-  llvm::SmallPtrSet<Module *, 4> Visited;
-  SmallVector<Module *, 4> Stack;
+  // The visibility IDs of modules we pushed onto the stack.
+  llvm::SmallDenseSet<unsigned, 16> Visited;
+  SmallVector<ModuleRef, 4> Stack;
   Stack.push_back(Mod);
   while (!Stack.empty()) {
-    Mod = Stack.pop_back_val();
+    ModuleRef Ref = Stack.pop_back_val();
+    SmallVector<ModuleRef, 16> Exports;
 
-    if (NameVisibility <= Mod->NameVisibility) {
-      // This module already has this level of visibility (or greater), so
-      // there is nothing more to do.
-      continue;
-    }
+    if (Ref.canPropagateVisibilityLazily()) {
+      assert(Ref.getExternalSource() == this && "Foreign submodule source");
+      // The module hasn't been deserialized yet, so it has no deserialized
+      // names. Remember the visibility to apply on deserialization.
+      Module::NameVisibilityKind &Pending =
+          PendingNameVisibility[Ref.getExternalID()];
+      if (NameVisibility <= Pending)
+        continue;
+      Pending = NameVisibility;
 
-    if (Mod->isUnimportable()) {
-      // Modules that aren't importable cannot be made visible.
-      continue;
-    }
+      Ref.getLazyExports(Exports);
+    } else {
+      Module *M = Ref;
+      if (!M)
+        continue;
 
-    // Update the module's name visibility.
-    Mod->NameVisibility = NameVisibility;
+      if (NameVisibility <= M->NameVisibility) {
+        // This module already has this level of visibility (or greater), so
+        // there is nothing more to do.
+        continue;
+      }
 
-    // If we've already deserialized any names from this module,
-    // mark them as visible.
-    HiddenNamesMapType::iterator Hidden = HiddenNamesMap.find(Mod);
-    if (Hidden != HiddenNamesMap.end()) {
-      auto HiddenNames = std::move(*Hidden);
-      HiddenNamesMap.erase(Hidden);
-      makeNamesVisible(HiddenNames.second, HiddenNames.first);
-      assert(!HiddenNamesMap.contains(Mod) &&
-             "making names visible added hidden names");
+      if (M->isUnimportable()) {
+        // Modules that aren't importable cannot be made visible.
+        continue;
+      }
+
+      // Update the module's name visibility.
+      M->NameVisibility = NameVisibility;
+
+      // If we've already deserialized any names from this module,
+      // mark them as visible.
+      HiddenNamesMapType::iterator Hidden = HiddenNamesMap.find(M);
+      if (Hidden != HiddenNamesMap.end()) {
+        auto HiddenNames = std::move(*Hidden);
+        HiddenNamesMap.erase(Hidden);
+        makeNamesVisible(HiddenNames.second, HiddenNames.first);
+        assert(!HiddenNamesMap.contains(M) &&
+               "making names visible added hidden names");
+      }
+
+      M->getExportedModules(Exports);
     }
 
     // Push any exported modules onto the stack to be marked as visible.
-    SmallVector<Module *, 16> Exports;
-    Mod->getExportedModules(Exports);
-    for (SmallVectorImpl<Module *>::iterator
-           I = Exports.begin(), E = Exports.end(); I != E; ++I) {
-      Module *Exported = *I;
-      if (Visited.insert(Exported).second)
+    for (ModuleRef Exported : Exports) {
+      std::optional<unsigned> VisibilityID = Exported.getVisibilityID();
+      if (VisibilityID && Visited.insert(*VisibilityID).second)
         Stack.push_back(Exported);
     }
   }
@@ -6471,12 +6513,6 @@ Module *ASTReader::getSubmodule(uint32_t GlobalID) {
 
   ModuleMap &ModMap = PP.getHeaderSearchInfo().getModuleMap();
   bool KnowsTopLevelModule = ModMap.findModule(F.ModuleName) != nullptr;
-  // If we don't know the top-level module, there's no point in doing qualified
-  // lookup of its submodules; it won't find anything anywhere within this tree.
-  // Let's skip that and avoid some string lookups.
-  auto CreateModule = !KnowsTopLevelModule
-                          ? &ModuleMap::createModule
-                          : &ModuleMap::findOrCreateModuleFirst;
 
   Module *CurrentModule = nullptr;
   RecordData Record;
@@ -6554,8 +6590,25 @@ Module *ASTReader::getSubmodule(uint32_t GlobalID) {
           return nullptr;
       }
 
-      CurrentModule = std::invoke(CreateModule, &ModMap, Name, ParentModule,
-                                  IsFramework, IsExplicit);
+      // Reuse the module ModuleMap already knows, e.g. from parsing a module
+      // map. (Don't use ModuleMap::findOrCreateModule(), which would try to
+      // deserialize this submodule.) If we don't know the top-level module,
+      // there's no point in doing qualified lookup of its submodules; it won't
+      // find anything anywhere within this tree. Let's skip that and avoid some
+      // string lookups.
+      CurrentModule = nullptr;
+      if (KnowsTopLevelModule)
+        CurrentModule =
+            ModMap.lookupModuleQualified(Name, ParentModule).getExisting();
+      if (!CurrentModule) {
+        // Use the visibility ID reserved for this submodule, which visibility
+        // may have been propagated through before it got deserialized.
+        std::optional<unsigned> VisibilityID;
+        if (F.HasReservedVisibilityIDs)
+          VisibilityID = F.BaseVisibilityID + Index;
+        CurrentModule = ModMap.createModule(Name, ParentModule, IsFramework,
+                                            IsExplicit, VisibilityID);
+      }
 
       if (!ParentModule) {
         if ([[maybe_unused]] const ModuleFileKey *CurFileKey =
@@ -6615,10 +6668,19 @@ Module *ASTReader::getSubmodule(uint32_t GlobalID) {
         CurrentModule->Directory = ParentModule->Directory;
       }
 
+      SubmodulesLoaded[GlobalIndex] = CurrentModule;
+
+      // Apply the visibility this module was given by makeModuleVisible()
+      // before it was deserialized, before anything can observe the module.
+      if (auto It = PendingNameVisibility.find(GlobalID);
+          It != PendingNameVisibility.end()) {
+        if (It->second > CurrentModule->NameVisibility)
+          CurrentModule->NameVisibility = It->second;
+        PendingNameVisibility.erase(It);
+      }
+
       if (DeserializationListener)
         DeserializationListener->ModuleRead(GlobalID, CurrentModule);
-
-      SubmodulesLoaded[GlobalIndex] = CurrentModule;
 
       // Clear out data that will be replaced by what is in the module file.
       CurrentModule->LinkLibraries.clear();
@@ -6767,6 +6829,92 @@ Module *ASTReader::getSubmodule(uint32_t GlobalID) {
     }
     }
   }
+}
+
+Module *ASTReader::getLoadedSubmodule(SubmoduleID GlobalID) const {
+  if (GlobalID < NUM_PREDEF_SUBMODULE_IDS)
+    return nullptr;
+  SubmoduleID GlobalIndex = GlobalID - NUM_PREDEF_SUBMODULE_IDS;
+  if (GlobalIndex >= SubmodulesLoaded.size())
+    return nullptr;
+  return SubmodulesLoaded[GlobalIndex];
+}
+
+std::optional<unsigned> ASTReader::getSubmoduleVisibilityID(uint64_t GlobalID) {
+  if (GlobalID < NUM_PREDEF_SUBMODULE_IDS ||
+      GlobalID - NUM_PREDEF_SUBMODULE_IDS >= SubmodulesLoaded.size())
+    return std::nullopt;
+
+  if (Module *M = getLoadedSubmodule(GlobalID))
+    return M->getVisibilityID();
+
+  auto It = GlobalSubmoduleMap.find(GlobalID);
+  assert(It != GlobalSubmoduleMap.end());
+  ModuleFile &F = *It->second;
+  if (!F.HasReservedVisibilityIDs)
+    return std::nullopt;
+  return F.BaseVisibilityID +
+         (GlobalID - F.BaseSubmoduleID - NUM_PREDEF_SUBMODULE_IDS);
+}
+
+std::optional<ArrayRef<llvm::support::ulittle32_t>>
+ASTReader::getSubmoduleVisibilityGraphEntry(SubmoduleID GlobalID,
+                                            ModuleFile *&F) {
+  if (GlobalID < NUM_PREDEF_SUBMODULE_IDS ||
+      GlobalID - NUM_PREDEF_SUBMODULE_IDS >= SubmodulesLoaded.size())
+    return std::nullopt;
+
+  // Once a submodule has been deserialized, the Module object describes it.
+  if (getLoadedSubmodule(GlobalID))
+    return std::nullopt;
+
+  auto It = GlobalSubmoduleMap.find(GlobalID);
+  assert(It != GlobalSubmoduleMap.end());
+  F = It->second;
+  // We need the reserved visibility IDs to propagate visibility through
+  // submodules that haven't been deserialized yet.
+  if (!F->HasReservedVisibilityIDs || !F->SubmoduleVisibilityGraph)
+    return std::nullopt;
+
+  unsigned Index = GlobalID - F->BaseSubmoduleID - NUM_PREDEF_SUBMODULE_IDS;
+  uint32_t Begin = F->SubmoduleVisibilityGraphOffsets[Index];
+  uint32_t End = F->SubmoduleVisibilityGraphOffsets[Index + 1];
+  uint32_t Size = F->SubmoduleVisibilityGraphOffsets[F->LocalNumSubmodules];
+  // The entry starts with the flags.
+  if (Begin >= End || End > Size)
+    return std::nullopt;
+  return ArrayRef(F->SubmoduleVisibilityGraph + Begin,
+                  F->SubmoduleVisibilityGraph + End);
+}
+
+std::optional<bool> ASTReader::isSubmoduleExplicit(uint64_t GlobalID) {
+  if (Module *M = getLoadedSubmodule(GlobalID))
+    return bool(M->IsExplicit);
+  ModuleFile *F;
+  if (auto Entry = getSubmoduleVisibilityGraphEntry(GlobalID, F))
+    return (*Entry)[0] & SUBMODULE_VISIBILITY_EXPLICIT;
+  return std::nullopt;
+}
+
+bool ASTReader::canPropagateVisibilityLazily(uint64_t GlobalID) {
+  ModuleFile *F;
+  auto Entry = getSubmoduleVisibilityGraphEntry(GlobalID, F);
+  if (!Entry || (*Entry)[0] & SUBMODULE_VISIBILITY_NEEDS_DESERIALIZATION)
+    return false;
+  // The flags say that the submodule is importable if the top-level module is.
+  // Deserialize that one to check its requirements.
+  Module *TopLevel =
+      getSubmodule(getGlobalSubmoduleID(*F, F->LocalTopLevelSubmoduleID));
+  return TopLevel && !TopLevel->isUnimportable();
+}
+
+void ASTReader::getLazySubmoduleExports(uint64_t GlobalID,
+                                        SmallVectorImpl<uint64_t> &Exports) {
+  assert(canPropagateVisibilityLazily(GlobalID) && "Must deserialize module");
+  ModuleFile *F;
+  auto Entry = getSubmoduleVisibilityGraphEntry(GlobalID, F);
+  for (uint32_t LocalID : Entry->drop_front())
+    Exports.push_back(getGlobalSubmoduleID(*F, LocalID));
 }
 
 /// Parse the record that corresponds to a LangOptions data

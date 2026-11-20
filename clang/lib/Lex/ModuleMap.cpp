@@ -983,9 +983,10 @@ std::pair<Module *, bool> ModuleMap::findOrCreateModule(StringRef Name,
                                                         Module *Parent,
                                                         bool IsFramework,
                                                         bool IsExplicit) {
-  // Try to find an existing module with this name.
-  if (ModuleRef Sub = lookupModuleQualified(Name, Parent); Sub.getExisting())
-    return std::make_pair(Sub.getExisting(), false);
+  // Try to find an existing module with this name. If it's a submodule of an
+  // AST file, deserialize it instead of creating a separate module.
+  if (Module *Sub = lookupModuleQualified(Name, Parent))
+    return std::make_pair(Sub, false);
 
   // Create a new module with this name.
   Module *M = createModule(Name, Parent, IsFramework, IsExplicit);
@@ -993,13 +994,16 @@ std::pair<Module *, bool> ModuleMap::findOrCreateModule(StringRef Name,
 }
 
 Module *ModuleMap::createModule(StringRef Name, Module *Parent,
-                                bool IsFramework, bool IsExplicit) {
+                                bool IsFramework, bool IsExplicit,
+                                std::optional<unsigned> VisibilityID) {
   assert(!lookupModuleQualified(Name, Parent).getExisting() &&
          "Creating duplicate submodule");
 
+  if (!VisibilityID)
+    VisibilityID = NumCreatedModules++;
   Module *Result = new (ModulesAlloc.Allocate())
       Module(ModuleConstructorTag{}, Name, SourceLocation(), Parent,
-             IsFramework, IsExplicit, NumCreatedModules++);
+             IsFramework, IsExplicit, *VisibilityID);
   if (!Parent) {
     if (LangOpts.CurrentModule == Name)
       SourceModule = Result;

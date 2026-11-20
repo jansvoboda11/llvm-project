@@ -27,6 +27,7 @@
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/iterator_range.h"
+#include "llvm/Support/ErrorHandling.h"
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -56,6 +57,39 @@ class TargetInfo;
 class ExternalSubmoduleSource {
 public:
   virtual Module *getSubmodule(uint32_t GlobalID) = 0;
+
+  // The following functions allow propagating module visibility through
+  // submodules without deserializing them. The answers describe a submodule as
+  // it would be deserialized; once it has been, they describe the \c Module
+  // object.
+
+  /// Get the \c Module::VisibilityID of the given submodule, if known without
+  /// deserializing it.
+  virtual std::optional<unsigned> getSubmoduleVisibilityID(uint64_t GlobalID) {
+    return std::nullopt;
+  }
+
+  /// Determine whether the given submodule is explicit, if known without
+  /// deserializing it.
+  virtual std::optional<bool> isSubmoduleExplicit(uint64_t GlobalID) {
+    return std::nullopt;
+  }
+
+  /// Determine whether visibility can be propagated through the given
+  /// submodule without deserializing it: it hasn't been deserialized yet, it's
+  /// importable, and it doesn't conflict with any module.
+  virtual bool canPropagateVisibilityLazily(uint64_t GlobalID) {
+    return false;
+  }
+
+  /// Append the global IDs of the modules exported by the given submodule (as
+  /// computed by \c Module::getExportedModules()) to \p Exports. May only be
+  /// called if \c canPropagateVisibilityLazily() returns true.
+  virtual void getLazySubmoduleExports(uint64_t GlobalID,
+                                       SmallVectorImpl<uint64_t> &Exports) {
+    llvm_unreachable("can't propagate visibility lazily");
+  }
+
   virtual ~ExternalSubmoduleSource() = default;
 };
 
@@ -323,6 +357,47 @@ public:
   }
 
   Module *operator->() const { return *this; }
+
+  /// Get the external source of the referenced submodule, if any.
+  ExternalSubmoduleSource *getExternalSource() const {
+    return ExternalSource.getPointer();
+  }
+
+  /// Get the identifier of the referenced submodule in the external source, if
+  /// any.
+  uint64_t getExternalID() const { return SubmoduleID; }
+
+  // The following functions avoid materializing the referenced module when the
+  // external source can answer without doing so.
+
+  /// Get the \c Module::VisibilityID of the referenced module. Returns
+  /// std::nullopt if the reference is empty or fails to materialize.
+  std::optional<unsigned> getVisibilityID() const;
+
+  /// Determine whether the referenced module is explicit. Returns true if the
+  /// reference is empty or fails to materialize.
+  bool isExplicit() const;
+
+  /// Determine whether the referenced module is unimportable. Returns true if
+  /// the reference is empty or fails to materialize.
+  bool isUnimportable() const;
+
+  /// Determine whether visibility can be propagated through the referenced
+  /// module without materializing it. See
+  /// \c ExternalSubmoduleSource::canPropagateVisibilityLazily().
+  bool canPropagateVisibilityLazily() const;
+
+  /// Append the modules exported by the referenced module to \p Exported. May
+  /// only be called if \c canPropagateVisibilityLazily() returns true.
+  void getLazyExports(SmallVectorImpl<ModuleRef> &Exported) const;
+
+private:
+  /// Whether this references an external submodule that this reference hasn't
+  /// materialized (or failed to materialize) yet.
+  bool isUnmaterialized() const {
+    return !Existing && !ExternalSource.getInt() &&
+           ExternalSource.getPointer() && SubmoduleID;
+  }
 };
 
 /// Required to construct a Module.
@@ -1089,6 +1164,10 @@ public:
   /// directly exported), not the complete set of exported modules.
   void getExportedModules(SmallVectorImpl<Module *> &Exported) const;
 
+  /// Like the above, but avoids materializing the exported modules and the
+  /// submodules of this module where possible.
+  void getExportedModules(SmallVectorImpl<ModuleRef> &Exported) const;
+
   static StringRef getModuleInputBufferName() {
     return "<module-includes>";
   }
@@ -1141,7 +1220,7 @@ public:
 
   /// A callback to call when a module is made visible (directly or
   /// indirectly) by a call to \ref setVisible.
-  using VisibleCallback = llvm::function_ref<void(Module *M)>;
+  using VisibleCallback = llvm::function_ref<void(ModuleRef M)>;
 
   /// A callback to call when a module conflict is found. \p Path
   /// consists of a sequence of modules from the conflicting module to the one
@@ -1153,7 +1232,7 @@ public:
   /// Make a specific module visible.
   void setVisible(
       Module *M, SourceLocation Loc, bool IncludeExports = true,
-      VisibleCallback Vis = [](Module *) {},
+      VisibleCallback Vis = [](ModuleRef) {},
       ConflictCallback Cb = [](ArrayRef<Module *>, Module *, StringRef) {});
 
 private:

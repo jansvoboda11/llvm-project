@@ -401,9 +401,16 @@ Module *Module::getPrivateModuleFragment() const {
 }
 
 void Module::getExportedModules(SmallVectorImpl<Module *> &Exported) const {
+  SmallVector<ModuleRef, 16> ExportedRefs;
+  getExportedModules(ExportedRefs);
+  for (ModuleRef Ref : ExportedRefs)
+    Exported.push_back(Ref);
+}
+
+void Module::getExportedModules(SmallVectorImpl<ModuleRef> &Exported) const {
   // All non-explicit submodules are exported.
-  for (Module *Mod : submodules())
-    if (!Mod->IsExplicit)
+  for (ModuleRef Mod : submodules())
+    if (!Mod.isExplicit())
       Exported.push_back(Mod);
 
   // Find re-exported modules by filtering the list of imported modules.
@@ -411,7 +418,7 @@ void Module::getExportedModules(SmallVectorImpl<Module *> &Exported) const {
   bool UnrestrictedWildcard = false;
   SmallVector<Module *, 4> WildcardRestrictions;
   for (unsigned I = 0, N = Exports.size(); I != N; ++I) {
-    Module *Mod = Exports[I].first;
+    ModuleRef Mod = Exports[I].first;
     if (!Exports[I].second) {
       // Export a named module directly; no wildcards involved.
       Exported.push_back(Mod);
@@ -439,7 +446,7 @@ void Module::getExportedModules(SmallVectorImpl<Module *> &Exported) const {
     return;
 
   for (unsigned I = 0, N = Imports.size(); I != N; ++I) {
-    Module *Mod = Imports[I];
+    ModuleRef Mod = Imports[I];
     bool Acceptable = UnrestrictedWildcard;
     if (!Acceptable) {
       // Check whether this module meets one of the restrictions.
@@ -675,6 +682,46 @@ LLVM_DUMP_METHOD void Module::dump() const {
   print(llvm::errs(), 0, true);
 }
 
+std::optional<unsigned> ModuleRef::getVisibilityID() const {
+  if (isUnmaterialized())
+    if (std::optional<unsigned> ID =
+            ExternalSource.getPointer()->getSubmoduleVisibilityID(SubmoduleID))
+      return ID;
+  if (Module *M = *this)
+    return M->getVisibilityID();
+  return std::nullopt;
+}
+
+bool ModuleRef::isExplicit() const {
+  if (isUnmaterialized())
+    if (std::optional<bool> Explicit =
+            ExternalSource.getPointer()->isSubmoduleExplicit(SubmoduleID))
+      return *Explicit;
+  Module *M = *this;
+  return !M || M->IsExplicit;
+}
+
+bool ModuleRef::isUnimportable() const {
+  // Visibility can only be propagated lazily through importable modules.
+  if (canPropagateVisibilityLazily())
+    return false;
+  Module *M = *this;
+  return !M || M->isUnimportable();
+}
+
+bool ModuleRef::canPropagateVisibilityLazily() const {
+  return isUnmaterialized() &&
+         ExternalSource.getPointer()->canPropagateVisibilityLazily(SubmoduleID);
+}
+
+void ModuleRef::getLazyExports(SmallVectorImpl<ModuleRef> &Exported) const {
+  assert(canPropagateVisibilityLazily() && "Must materialize the module");
+  SmallVector<uint64_t, 16> ExportIDs;
+  ExternalSource.getPointer()->getLazySubmoduleExports(SubmoduleID, ExportIDs);
+  for (uint64_t ExportID : ExportIDs)
+    Exported.push_back(ModuleRef(ExternalSource.getPointer(), ExportID));
+}
+
 void VisibleModuleSet::setVisible(Module *M, SourceLocation Loc,
                                   bool IncludeExports, VisibleCallback Vis,
                                   ConflictCallback Cb) {
@@ -687,33 +734,50 @@ void VisibleModuleSet::setVisible(Module *M, SourceLocation Loc,
   ++Generation;
 
   struct Visiting {
-    Module *M;
+    ModuleRef M;
     Visiting *ExportedBy;
   };
 
   std::function<void(Visiting)> VisitModule = [&](Visiting V) {
     // Nothing to do for a module that's already visible.
-    unsigned ID = V.M->getVisibilityID();
-    if (ImportLocs.size() <= ID)
-      ImportLocs.resize(ID + 1);
-    else if (ImportLocs[ID].isValid())
+    std::optional<unsigned> ID = V.M.getVisibilityID();
+    if (!ID)
+      return;
+    if (ImportLocs.size() <= *ID)
+      ImportLocs.resize(*ID + 1);
+    else if (ImportLocs[*ID].isValid())
       return;
 
-    ImportLocs[ID] = Loc;
+    ImportLocs[*ID] = Loc;
     Vis(V.M);
 
-    // Make any exported modules visible.
-    if (IncludeExports) {
-      SmallVector<Module *, 16> Exports;
-      V.M->getExportedModules(Exports);
-      for (Module *E : Exports) {
-        // Don't import non-importable modules.
-        if (!E->isUnimportable())
-          VisitModule({E, &V});
-      }
+    // Find the exported modules, without materializing the module if it hasn't
+    // been yet and that isn't necessary.
+    SmallVector<ModuleRef, 16> Exports;
+    Module *Mod = nullptr;
+    if (V.M.canPropagateVisibilityLazily()) {
+      if (IncludeExports)
+        V.M.getLazyExports(Exports);
+    } else {
+      Mod = V.M;
+      if (!Mod)
+        return;
+      if (IncludeExports)
+        Mod->getExportedModules(Exports);
     }
 
-    for (auto &C : V.M->Conflicts) {
+    // Make any exported modules visible.
+    for (ModuleRef E : Exports) {
+      // Don't import non-importable modules.
+      if (!E.isUnimportable())
+        VisitModule({E, &V});
+    }
+
+    // Modules we propagated visibility through lazily have no conflicts.
+    if (!Mod)
+      return;
+
+    for (auto &C : Mod->Conflicts) {
       if (isVisible(C.Other)) {
         llvm::SmallVector<Module*, 8> Path;
         for (Visiting *I = &V; I; I = I->ExportedBy)
