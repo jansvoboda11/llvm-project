@@ -1522,6 +1522,7 @@ bool ModuleMap::parseModuleMapFile(FileEntryRef File, bool IsSystem,
       std::make_unique<modulemap::ModuleMapFile>(std::move(*MaybeMMF)));
   const modulemap::ModuleMapFile &MMF = *ParsedModuleMaps.back();
   std::vector<const modulemap::ExternModuleDecl *> PendingExternalModuleMaps;
+  SmallVector<const modulemap::ModuleDecl *, 1> DeclsOfLoadedModules;
   std::function<void(const modulemap::ModuleDecl &)> CollectExternDecls =
       [&](const modulemap::ModuleDecl &MD) {
         for (const auto &Decl : MD.Decls) {
@@ -1548,9 +1549,11 @@ bool ModuleMap::parseModuleMapFile(FileEntryRef File, bool IsSystem,
                      // Only use the first part of the name even for submodules.
                      // This will correctly load the submodule declarations when
                      // the module is loaded.
-                     auto &ModuleDecls =
-                         ParsedModules[StringRef(MD.Id.front().first)];
+                     StringRef TopLevelName = MD.Id.front().first;
+                     auto &ModuleDecls = ParsedModules[TopLevelName];
                      ModuleDecls.push_back(std::pair(&MMF, &MD));
+                     if (Modules.contains(TopLevelName))
+                       DeclsOfLoadedModules.push_back(&MD);
                      CollectExternDecls(MD);
                    },
                    [&](const modulemap::ExternModuleDecl &EMD) {
@@ -1585,6 +1588,17 @@ bool ModuleMap::parseModuleMapFile(FileEntryRef File, bool IsSystem,
   }
 
   ParsedModuleMap[File] = &MMF;
+
+  // Declarations that extend or redefine an already loaded top-level module
+  // (e.g. `module A.B` in a different module map file than `module A`) would
+  // never be loaded by findOrLoadModule(), which only loads parsed
+  // declarations of modules that aren't loaded yet. Load them now, which is
+  // what eager loading of this module map file would do, so that submodules
+  // are added to the existing module and redefinitions are diagnosed.
+  for (const modulemap::ModuleDecl *MD : DeclsOfLoadedModules) {
+    Diags.Report(diag::remark_mmap_load_module) << MD->Id.front().first;
+    loadParsedModuleDecl(MMF, *MD);
+  }
 
   for (const auto &Cb : Callbacks)
     Cb->moduleMapFileRead(SourceLocation(), File, IsSystem);
@@ -2477,16 +2491,18 @@ Module *ModuleMap::findOrLoadModule(StringRef Name) {
 
   Diags.Report(diag::remark_mmap_load_module) << Name;
 
-  for (const auto &ModuleDecl : ParsedMod->second) {
-    const modulemap::ModuleMapFile &MMF = *ModuleDecl.first;
-    ModuleMapLoader Loader(SourceMgr, Diags, const_cast<ModuleMap &>(*this),
-                           MMF.ID, *MMF.Dir, MMF.IsSystem,
-                           MMF.ImplicitlyDiscovered);
-    if (Loader.loadModuleDecl(*ModuleDecl.second))
+  for (const auto &ModuleDecl : ParsedMod->second)
+    if (loadParsedModuleDecl(*ModuleDecl.first, *ModuleDecl.second))
       return nullptr;
-  }
 
   return findModule(Name);
+}
+
+bool ModuleMap::loadParsedModuleDecl(const modulemap::ModuleMapFile &MMF,
+                                     const modulemap::ModuleDecl &MD) {
+  ModuleMapLoader Loader(SourceMgr, Diags, *this, MMF.ID, *MMF.Dir,
+                         MMF.IsSystem, MMF.ImplicitlyDiscovered);
+  return Loader.loadModuleDecl(MD);
 }
 
 bool ModuleMap::parseAndLoadModuleMapFile(FileEntryRef File, bool IsSystem,

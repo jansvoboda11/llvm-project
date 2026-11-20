@@ -30,6 +30,16 @@
 // RUN: %clang @%t/Client.rsp
 // RUN: %clang @%t/tu.rsp
 
+// Lazily loading module maps must still find Parent.Sub in aaa/module.modulemap
+// even though Parent was already loaded from zzz/module.modulemap.
+// RUN: clang-scan-deps -format experimental-full -- \
+// RUN:   %clang -fmodules -fimplicit-module-maps -fmodules-cache-path=%t/cache-lazy \
+// RUN:     -Xclang -fmodules-lazy-load-module-maps \
+// RUN:     -I %t/client -I %t/zzz -I %t/aaa -c %t/tu.m -o %t/tu.o \
+// RUN:   > %t/result-lazy.json
+// RUN: %deps-to-rsp %t/result-lazy.json --module-name=Client > %t/Client-lazy.rsp
+// RUN: cat %t/Client-lazy.rsp | sed 's:\\\\\?:/:g' | FileCheck %s -DPREFIX=%/t
+
 //--- zzz/module.modulemap
 module Parent { header "parent.h" }
 

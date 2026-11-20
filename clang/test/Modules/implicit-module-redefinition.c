@@ -18,6 +18,15 @@
 // CHECK: first{{[/\\]}}module.modulemap:5:8: error: redefinition of module 'b'
 // CHECK: second{{[/\\]}}module.modulemap:1:8: note: previously defined here
 
+// Lazily loading module maps must diagnose the redefinition the same way, even
+// though nothing requests module 'b' from first/module.modulemap.
+// RUN: rm -rf %t/cache
+// RUN: not %clang_cc1 -x objective-c -fmodules -fimplicit-module-maps \
+// RUN:   -fmodules-lazy-load-module-maps -I %t/second -I %t/first \
+// RUN:   -fmodules-cache-path=%t/cache \
+// RUN:   %t/sourcefile.c 2>&1 | FileCheck %s
+// RUN: rm -rf %t/cache
+
 // On the other hand, we do NOT detect error if we load a's modulemap first.
 // Checking duplicating module decls in general is too expensive, since
 // it requires loading all the modulemaps. The command below should succeed.

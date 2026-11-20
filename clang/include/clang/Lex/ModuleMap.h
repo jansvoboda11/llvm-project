@@ -523,6 +523,14 @@ public:
 
   Module *findOrLoadModule(StringRef Name);
 
+private:
+  /// Load a single top-level module declaration from a parsed module map.
+  /// \returns true on error.
+  bool loadParsedModuleDecl(const modulemap::ModuleMapFile &MMF,
+                            const modulemap::ModuleDecl &MD);
+
+public:
+
   /// Determine if a top-level module named \p Name was loaded or parsed.
   bool isModuleKnown(StringRef Name) const {
     return Modules.contains(Name) || ParsedModules.contains(Name);
