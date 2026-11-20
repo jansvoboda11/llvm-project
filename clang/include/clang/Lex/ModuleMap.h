@@ -281,6 +281,17 @@ private:
 
   std::vector<std::unique_ptr<modulemap::ModuleMapFile>> ParsedModuleMaps;
 
+  /// The parsed contents of the module map files in \c ParsedModuleMaps that
+  /// were parsed by this instance.
+  std::vector<std::unique_ptr<modulemap::ParsedModuleMapContents>>
+      LocalParsedContents;
+
+  /// Parse \p Buffer from \p StartOffset. Sets \p OwnedContents if the result
+  /// is owned by the caller.
+  const modulemap::ParsedModuleMapContents &getParsedContents(
+      llvm::MemoryBufferRef Buffer, unsigned StartOffset,
+      std::unique_ptr<modulemap::ParsedModuleMapContents> &OwnedContents);
+
   /// Map from top level module name to a list of ModuleDecls in the order they
   /// were discovered. This allows handling shadowing correctly and diagnosing
   /// redefinitions.

@@ -20,10 +20,18 @@
 #include "clang/Lex/Lexer.h"
 #include "clang/Lex/ModuleMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Statistic.h"
 #include <optional>
 
 using namespace clang;
 using namespace modulemap;
+
+#define DEBUG_TYPE "modulemap"
+
+ALWAYS_ENABLED_STATISTIC(NumModuleMapFilesParsed,
+                         "Number of module map files lexed and parsed");
+ALWAYS_ENABLED_STATISTIC(NumModuleMapBytesParsed,
+                         "Number of module map bytes lexed and parsed");
 
 namespace {
 struct MMToken {
@@ -58,7 +66,8 @@ struct MMToken {
     RSquare
   } Kind;
 
-  SourceLocation::UIntTy Location;
+  /// The offset of the token in the buffer.
+  uint32_t Location;
   unsigned StringLength;
   union {
     // If Kind != IntegerLiteral.
@@ -77,9 +86,7 @@ struct MMToken {
 
   bool is(TokenKind K) const { return Kind == K; }
 
-  SourceLocation getLocation() const {
-    return SourceLocation::getFromRawEncoding(Location);
-  }
+  Loc getLocation() const { return Loc(Location); }
 
   uint64_t getInteger() const {
     return Kind == IntegerLiteral ? IntegerValue : 0;
@@ -91,13 +98,53 @@ struct MMToken {
   }
 };
 
+/// Records a diagnostic reported while parsing a module map file. Only accepts
+/// the kinds of arguments that \c ModuleMapFile::reportDiagnostics() can
+/// replay, without any implicit conversions.
+class RecordedDiagnosticBuilder {
+  RecordedDiagnostic &D;
+
+public:
+  explicit RecordedDiagnosticBuilder(RecordedDiagnostic &D) : D(D) {}
+
+  const RecordedDiagnosticBuilder &operator<<(StringRef S) const {
+    D.Args.push_back(S.str());
+    return *this;
+  }
+  const RecordedDiagnosticBuilder &operator<<(const char *S) const {
+    D.Args.push_back(std::string(S));
+    return *this;
+  }
+  const RecordedDiagnosticBuilder &operator<<(const std::string &S) const {
+    D.Args.push_back(S);
+    return *this;
+  }
+  const RecordedDiagnosticBuilder &operator<<(int I) const {
+    D.Args.push_back(I);
+    return *this;
+  }
+  const RecordedDiagnosticBuilder &operator<<(unsigned I) const {
+    D.Args.push_back(I);
+    return *this;
+  }
+  const RecordedDiagnosticBuilder &operator<<(LocRange R) const {
+    D.Args.push_back(R);
+    return *this;
+  }
+  /// Any other argument type can't be replayed.
+  template <typename T>
+  const RecordedDiagnosticBuilder &operator<<(const T &) const = delete;
+};
+
 struct ModuleMapFileParser {
   // External context
   Lexer &L;
-  DiagnosticsEngine &Diags;
 
-  /// Parsed representation of the module map file
-  ModuleMapFile MMF{};
+  /// The location of the start of the buffer, as seen by the lexer.
+  SourceLocation BufferStartLoc;
+
+  /// Parsed representation of the module map file, and the diagnostics.
+  ParsedModuleMapContents &Result;
 
   bool HadError = false;
 
@@ -114,21 +161,30 @@ struct ModuleMapFileParser {
   std::optional<UseDecl> parseUseDecl();
   std::optional<RequiresDecl> parseRequiresDecl();
   std::optional<HeaderDecl> parseHeaderDecl(MMToken::TokenKind LeadingToken,
-                                            SourceLocation LeadingLoc);
-  std::optional<ExcludeDecl> parseExcludeDecl(clang::SourceLocation LeadingLoc);
-  std::optional<UmbrellaDirDecl>
-  parseUmbrellaDirDecl(SourceLocation UmbrellaLoc);
+                                            Loc LeadingLoc);
+  std::optional<ExcludeDecl> parseExcludeDecl(Loc LeadingLoc);
+  std::optional<UmbrellaDirDecl> parseUmbrellaDirDecl(Loc UmbrellaLoc);
   std::optional<LinkDecl> parseLinkDecl();
 
-  SourceLocation consumeToken();
+  Loc consumeToken();
   void skipUntil(MMToken::TokenKind K);
-  bool parseModuleId(ModuleId &Id);
+  bool parseModuleId(modulemap::ModuleId &Id);
   bool parseOptionalAttributes(ModuleAttributes &Attrs);
 
-  SourceLocation getLocation() const { return Tok.getLocation(); };
+  Loc getLocation() const { return Tok.getLocation(); };
+
+  /// The offset of a location produced by the lexer.
+  uint32_t getOffset(SourceLocation SL) const {
+    return SL.getRawEncoding() - BufferStartLoc.getRawEncoding();
+  }
+
+  RecordedDiagnosticBuilder Diag(Loc L, unsigned DiagID) {
+    Result.Diagnostics.push_back({DiagID, L, {}});
+    return RecordedDiagnosticBuilder(Result.Diagnostics.back());
+  }
 };
 
-std::string formatModuleId(const ModuleId &Id) {
+std::string formatModuleId(const modulemap::ModuleId &Id) {
   std::string result;
   {
     llvm::raw_string_ostream OS(result);
@@ -144,36 +200,32 @@ std::string formatModuleId(const ModuleId &Id) {
 }
 } // end anonymous namespace
 
-std::optional<ModuleMapFile>
-modulemap::parseModuleMap(FileID ID, clang::DirectoryEntryRef Dir,
-                          SourceManager &SM, DiagnosticsEngine &Diags,
-                          bool IsSystem, bool ImplicitlyDiscovered,
-                          unsigned *Offset) {
-  std::optional<llvm::MemoryBufferRef> Buffer = SM.getBufferOrNone(ID);
+std::unique_ptr<ParsedModuleMapContents>
+modulemap::parseModuleMapContents(llvm::MemoryBufferRef Buffer,
+                                  unsigned StartOffset, bool CopyBuffer) {
+  auto Result = std::make_unique<ParsedModuleMapContents>();
+  if (CopyBuffer) {
+    Result->OwnedBuffer = llvm::MemoryBuffer::getMemBufferCopy(
+        Buffer.getBuffer(), Buffer.getBufferIdentifier());
+    Buffer = Result->OwnedBuffer->getMemBufferRef();
+  }
+  assert(StartOffset <= Buffer.getBufferSize() && "invalid buffer offset");
+  Result->StartOffset = StartOffset;
+  ++NumModuleMapFilesParsed;
+  NumModuleMapBytesParsed += Buffer.getBufferSize() - StartOffset;
+
   LangOptions LOpts;
   LOpts.LangStd = clang::LangStandard::lang_c99;
-  Lexer L(SM.getLocForStartOfFile(ID), LOpts, Buffer->getBufferStart(),
-          Buffer->getBufferStart() + (Offset ? *Offset : 0),
-          Buffer->getBufferEnd());
-  SourceLocation Start = L.getSourceLocation();
+  // The lexer needs a location for the start of the buffer. Any valid file
+  // location will do, as locations are turned into offsets.
+  SourceLocation BufferStartLoc = SourceLocation::getFromRawEncoding(1);
+  Lexer L(BufferStartLoc, LOpts, Buffer.getBufferStart(),
+          Buffer.getBufferStart() + StartOffset, Buffer.getBufferEnd());
 
-  ModuleMapFileParser Parser{L, Diags};
-  bool Failed = Parser.parseTopLevelDecls();
-
-  if (Offset) {
-    auto Loc = SM.getDecomposedLoc(Parser.getLocation());
-    assert(Loc.first == ID && "stopped in a different file?");
-    *Offset = Loc.second;
-  }
-
-  if (Failed)
-    return std::nullopt;
-  Parser.MMF.ID = ID;
-  Parser.MMF.Dir = Dir;
-  Parser.MMF.Start = Start;
-  Parser.MMF.IsSystem = IsSystem;
-  Parser.MMF.ImplicitlyDiscovered = ImplicitlyDiscovered;
-  return std::move(Parser.MMF);
+  ModuleMapFileParser Parser{L, BufferStartLoc, *Result};
+  Result->Failed = Parser.parseTopLevelDecls();
+  Result->EndOffset = Parser.getLocation().getOffset();
+  return Result;
 }
 
 bool ModuleMapFileParser::parseTopLevelDecls() {
@@ -186,7 +238,7 @@ bool ModuleMapFileParser::parseTopLevelDecls() {
     case MMToken::ExternKeyword: {
       std::optional<ExternModuleDecl> EMD = parseExternModuleDecl();
       if (EMD)
-        MMF.Decls.push_back(std::move(*EMD));
+        Result.Decls.push_back(std::move(*EMD));
       break;
     }
     case MMToken::ExplicitKeyword:
@@ -194,7 +246,7 @@ bool ModuleMapFileParser::parseTopLevelDecls() {
     case MMToken::FrameworkKeyword: {
       std::optional<ModuleDecl> MD = parseModuleDecl(true);
       if (MD)
-        MMF.Decls.push_back(std::move(*MD));
+        Result.Decls.push_back(std::move(*MD));
       break;
     }
     case MMToken::Comma:
@@ -220,7 +272,7 @@ bool ModuleMapFileParser::parseTopLevelDecls() {
     case MMToken::TextualKeyword:
     case MMToken::UmbrellaKeyword:
     case MMToken::UseKeyword:
-      Diags.Report(Tok.getLocation(), diag::err_mmap_expected_module);
+      Diag(Tok.getLocation(), diag::err_mmap_expected_module);
       HadError = true;
       consumeToken();
       break;
@@ -252,7 +304,7 @@ std::optional<ModuleDecl> ModuleMapFileParser::parseModuleDecl(bool TopLevel) {
 
   ModuleDecl MDecl;
 
-  SourceLocation ExplicitLoc;
+  Loc ExplicitLoc;
   MDecl.Explicit = false;
   MDecl.Framework = false;
 
@@ -264,7 +316,7 @@ std::optional<ModuleDecl> ModuleMapFileParser::parseModuleDecl(bool TopLevel) {
 
   // Parse 'framework' keyword, if present.
   if (Tok.is(MMToken::FrameworkKeyword)) {
-    SourceLocation FrameworkLoc = consumeToken();
+    Loc FrameworkLoc = consumeToken();
     if (!MDecl.Location.isValid())
       MDecl.Location = FrameworkLoc;
     MDecl.Framework = true;
@@ -272,22 +324,22 @@ std::optional<ModuleDecl> ModuleMapFileParser::parseModuleDecl(bool TopLevel) {
 
   // Parse 'module' keyword.
   if (!Tok.is(MMToken::ModuleKeyword)) {
-    Diags.Report(Tok.getLocation(), diag::err_mmap_expected_module);
+    Diag(Tok.getLocation(), diag::err_mmap_expected_module);
     consumeToken();
     HadError = true;
     return std::nullopt;
   }
-  SourceLocation ModuleLoc = consumeToken();
+  Loc ModuleLoc = consumeToken();
   if (!MDecl.Location.isValid())
     MDecl.Location = ModuleLoc; // 'module' keyword
 
   // If we have a wildcard for the module name, this is an inferred submodule.
   // We treat it as a normal module at this point.
   if (Tok.is(MMToken::Star)) {
-    SourceLocation StarLoc = consumeToken();
+    Loc StarLoc = consumeToken();
     MDecl.Id.push_back({"*", StarLoc});
     if (TopLevel && !MDecl.Framework) {
-      Diags.Report(StarLoc, diag::err_mmap_top_level_inferred_submodule);
+      Diag(StarLoc, diag::err_mmap_top_level_inferred_submodule);
       HadError = true;
       return std::nullopt;
     }
@@ -299,15 +351,15 @@ std::optional<ModuleDecl> ModuleMapFileParser::parseModuleDecl(bool TopLevel) {
     }
     if (!TopLevel) {
       if (MDecl.Id.size() > 1) {
-        Diags.Report(MDecl.Id.front().second,
+        Diag(MDecl.Id.front().second,
                      diag::err_mmap_nested_submodule_id)
-            << SourceRange(MDecl.Id.front().second, MDecl.Id.back().second);
+            << LocRange(MDecl.Id.front().second, MDecl.Id.back().second);
 
         HadError = true;
       }
     } else if (MDecl.Id.size() == 1 && MDecl.Explicit) {
       // Top-level modules can't be explicit.
-      Diags.Report(ExplicitLoc, diag::err_mmap_explicit_top_level);
+      Diag(ExplicitLoc, diag::err_mmap_explicit_top_level);
       MDecl.Explicit = false;
       HadError = true;
     }
@@ -319,12 +371,12 @@ std::optional<ModuleDecl> ModuleMapFileParser::parseModuleDecl(bool TopLevel) {
 
   // Parse the opening brace.
   if (!Tok.is(MMToken::LBrace)) {
-    Diags.Report(Tok.getLocation(), diag::err_mmap_expected_lbrace)
+    Diag(Tok.getLocation(), diag::err_mmap_expected_lbrace)
         << MDecl.Id.back().first;
     HadError = true;
     return std::nullopt;
   }
-  SourceLocation LBraceLoc = consumeToken();
+  Loc LBraceLoc = consumeToken();
 
   bool Done = false;
   do {
@@ -338,7 +390,7 @@ std::optional<ModuleDecl> ModuleMapFileParser::parseModuleDecl(bool TopLevel) {
     case MMToken::ConfigMacros:
       // Only top-level modules can have configuration macros.
       if (!TopLevel)
-        Diags.Report(Tok.getLocation(), diag::err_mmap_config_macro_submodule);
+        Diag(Tok.getLocation(), diag::err_mmap_config_macro_submodule);
       SubDecl = parseConfigMacrosDecl();
       break;
 
@@ -362,7 +414,7 @@ std::optional<ModuleDecl> ModuleMapFileParser::parseModuleDecl(bool TopLevel) {
 
     case MMToken::ExportAsKeyword:
       if (!TopLevel) {
-        Diags.Report(Tok.getLocation(), diag::err_mmap_submodule_export_as);
+        Diag(Tok.getLocation(), diag::err_mmap_submodule_export_as);
         parseExportAsDecl();
       } else
         SubDecl = parseExportAsDecl();
@@ -381,7 +433,7 @@ std::optional<ModuleDecl> ModuleMapFileParser::parseModuleDecl(bool TopLevel) {
       break;
 
     case MMToken::UmbrellaKeyword: {
-      SourceLocation UmbrellaLoc = consumeToken();
+      Loc UmbrellaLoc = consumeToken();
       if (Tok.is(MMToken::HeaderKeyword))
         SubDecl = parseHeaderDecl(MMToken::UmbrellaKeyword, UmbrellaLoc);
       else
@@ -390,7 +442,7 @@ std::optional<ModuleDecl> ModuleMapFileParser::parseModuleDecl(bool TopLevel) {
     }
 
     case MMToken::ExcludeKeyword: {
-      SourceLocation ExcludeLoc = consumeToken();
+      Loc ExcludeLoc = consumeToken();
       if (Tok.is(MMToken::HeaderKeyword))
         SubDecl = parseHeaderDecl(MMToken::ExcludeKeyword, ExcludeLoc);
       else
@@ -411,7 +463,7 @@ std::optional<ModuleDecl> ModuleMapFileParser::parseModuleDecl(bool TopLevel) {
       break;
 
     default:
-      Diags.Report(Tok.getLocation(), diag::err_mmap_expected_member);
+      Diag(Tok.getLocation(), diag::err_mmap_expected_member);
       consumeToken();
       break;
     }
@@ -422,8 +474,8 @@ std::optional<ModuleDecl> ModuleMapFileParser::parseModuleDecl(bool TopLevel) {
   if (Tok.is(MMToken::RBrace))
     consumeToken();
   else {
-    Diags.Report(Tok.getLocation(), diag::err_mmap_expected_rbrace);
-    Diags.Report(LBraceLoc, diag::note_mmap_lbrace_match);
+    Diag(Tok.getLocation(), diag::err_mmap_expected_rbrace);
+    Diag(LBraceLoc, diag::note_mmap_lbrace_match);
     HadError = true;
   }
   return std::move(MDecl);
@@ -436,7 +488,7 @@ std::optional<ExternModuleDecl> ModuleMapFileParser::parseExternModuleDecl() {
 
   // Parse 'module' keyword.
   if (!Tok.is(MMToken::ModuleKeyword)) {
-    Diags.Report(Tok.getLocation(), diag::err_mmap_expected_module);
+    Diag(Tok.getLocation(), diag::err_mmap_expected_module);
     consumeToken();
     HadError = true;
     return std::nullopt;
@@ -451,7 +503,7 @@ std::optional<ExternModuleDecl> ModuleMapFileParser::parseExternModuleDecl() {
 
   // Parse the referenced module map file name.
   if (!Tok.is(MMToken::StringLiteral)) {
-    Diags.Report(Tok.getLocation(), diag::err_mmap_expected_mmap_file);
+    Diag(Tok.getLocation(), diag::err_mmap_expected_mmap_file);
     HadError = true;
     return std::nullopt;
   }
@@ -498,7 +550,7 @@ std::optional<ConfigMacrosDecl> ModuleMapFileParser::parseConfigMacrosDecl() {
     // We expect to see a macro name here.
     // FIXME: Support macros with the same name as a keyword here.
     if (!Tok.is(MMToken::Identifier)) {
-      Diags.Report(Tok.getLocation(), diag::err_mmap_expected_config_macro);
+      Diag(Tok.getLocation(), diag::err_mmap_expected_config_macro);
       return std::nullopt;
     }
 
@@ -524,15 +576,15 @@ std::optional<ConflictDecl> ModuleMapFileParser::parseConflictDecl() {
 
   // Parse the ','.
   if (!Tok.is(MMToken::Comma)) {
-    Diags.Report(Tok.getLocation(), diag::err_mmap_expected_conflicts_comma)
-        << SourceRange(CD.Location);
+    Diag(Tok.getLocation(), diag::err_mmap_expected_conflicts_comma)
+        << LocRange(CD.Location);
     return std::nullopt;
   }
   consumeToken();
 
   // Parse the message.
   if (!Tok.is(MMToken::StringLiteral)) {
-    Diags.Report(Tok.getLocation(), diag::err_mmap_expected_conflicts_message)
+    Diag(Tok.getLocation(), diag::err_mmap_expected_conflicts_message)
         << formatModuleId(CD.Id);
     return std::nullopt;
   }
@@ -578,7 +630,7 @@ std::optional<ExportDecl> ModuleMapFileParser::parseExportDecl() {
       break;
     }
 
-    Diags.Report(Tok.getLocation(), diag::err_mmap_module_id);
+    Diag(Tok.getLocation(), diag::err_mmap_module_id);
     HadError = true;
     return std::nullopt;
   } while (true);
@@ -596,7 +648,7 @@ std::optional<ExportAsDecl> ModuleMapFileParser::parseExportAsDecl() {
   EAD.Location = consumeToken();
 
   if (!Tok.is(MMToken::Identifier)) {
-    Diags.Report(Tok.getLocation(), diag::err_mmap_module_id);
+    Diag(Tok.getLocation(), diag::err_mmap_module_id);
     HadError = true;
     return std::nullopt;
   }
@@ -604,7 +656,7 @@ std::optional<ExportAsDecl> ModuleMapFileParser::parseExportAsDecl() {
   if (parseModuleId(EAD.Id))
     return std::nullopt;
   if (EAD.Id.size() > 1)
-    Diags.Report(EAD.Id[1].second, diag::err_mmap_qualified_export_as);
+    Diag(EAD.Id[1].second, diag::err_mmap_qualified_export_as);
   return std::move(EAD);
 }
 
@@ -646,7 +698,7 @@ std::optional<RequiresDecl> ModuleMapFileParser::parseRequiresDecl() {
     }
 
     if (!Tok.is(MMToken::Identifier)) {
-      Diags.Report(Tok.getLocation(), diag::err_mmap_expected_feature);
+      Diag(Tok.getLocation(), diag::err_mmap_expected_feature);
       HadError = true;
       return std::nullopt;
     }
@@ -677,7 +729,7 @@ std::optional<RequiresDecl> ModuleMapFileParser::parseRequiresDecl() {
 ///     'umbrella' 'header' string-literal
 std::optional<HeaderDecl>
 ModuleMapFileParser::parseHeaderDecl(MMToken::TokenKind LeadingToken,
-                                     clang::SourceLocation LeadingLoc) {
+                                     Loc LeadingLoc) {
   HeaderDecl HD;
   HD.Private = false;
   HD.Excluded = false;
@@ -700,7 +752,7 @@ ModuleMapFileParser::parseHeaderDecl(MMToken::TokenKind LeadingToken,
 
   if (LeadingToken != MMToken::HeaderKeyword) {
     if (!Tok.is(MMToken::HeaderKeyword)) {
-      Diags.Report(Tok.getLocation(), diag::err_mmap_expected_header)
+      Diag(Tok.getLocation(), diag::err_mmap_expected_header)
           << (LeadingToken == MMToken::PrivateKeyword   ? "private"
               : LeadingToken == MMToken::ExcludeKeyword ? "exclude"
               : LeadingToken == MMToken::TextualKeyword ? "textual"
@@ -712,7 +764,7 @@ ModuleMapFileParser::parseHeaderDecl(MMToken::TokenKind LeadingToken,
 
   // Parse the header name.
   if (!Tok.is(MMToken::StringLiteral)) {
-    Diags.Report(Tok.getLocation(), diag::err_mmap_expected_header) << "header";
+    Diag(Tok.getLocation(), diag::err_mmap_expected_header) << "header";
     HadError = true;
     return std::nullopt;
   }
@@ -723,21 +775,21 @@ ModuleMapFileParser::parseHeaderDecl(MMToken::TokenKind LeadingToken,
   // If we were given stat information, parse it so we can skip looking for
   // the file.
   if (Tok.is(MMToken::LBrace)) {
-    SourceLocation LBraceLoc = consumeToken();
+    Loc LBraceLoc = consumeToken();
 
     while (!Tok.is(MMToken::RBrace) && !Tok.is(MMToken::EndOfFile)) {
       enum Attribute { Size, ModTime, Unknown };
       StringRef Str = Tok.getString();
-      SourceLocation Loc = consumeToken();
+      Loc Loc = consumeToken();
       switch (llvm::StringSwitch<Attribute>(Str)
                   .Case("size", Size)
                   .Case("mtime", ModTime)
                   .Default(Unknown)) {
       case Size:
         if (HD.Size)
-          Diags.Report(Loc, diag::err_mmap_duplicate_header_attribute) << Str;
+          Diag(Loc, diag::err_mmap_duplicate_header_attribute) << Str;
         if (!Tok.is(MMToken::IntegerLiteral)) {
-          Diags.Report(Tok.getLocation(),
+          Diag(Tok.getLocation(),
                        diag::err_mmap_invalid_header_attribute_value)
               << Str;
           skipUntil(MMToken::RBrace);
@@ -749,9 +801,9 @@ ModuleMapFileParser::parseHeaderDecl(MMToken::TokenKind LeadingToken,
 
       case ModTime:
         if (HD.MTime)
-          Diags.Report(Loc, diag::err_mmap_duplicate_header_attribute) << Str;
+          Diag(Loc, diag::err_mmap_duplicate_header_attribute) << Str;
         if (!Tok.is(MMToken::IntegerLiteral)) {
-          Diags.Report(Tok.getLocation(),
+          Diag(Tok.getLocation(),
                        diag::err_mmap_invalid_header_attribute_value)
               << Str;
           skipUntil(MMToken::RBrace);
@@ -762,7 +814,7 @@ ModuleMapFileParser::parseHeaderDecl(MMToken::TokenKind LeadingToken,
         break;
 
       case Unknown:
-        Diags.Report(Loc, diag::err_mmap_expected_header_attribute);
+        Diag(Loc, diag::err_mmap_expected_header_attribute);
         skipUntil(MMToken::RBrace);
         break;
       }
@@ -771,8 +823,8 @@ ModuleMapFileParser::parseHeaderDecl(MMToken::TokenKind LeadingToken,
     if (Tok.is(MMToken::RBrace))
       consumeToken();
     else {
-      Diags.Report(Tok.getLocation(), diag::err_mmap_expected_rbrace);
-      Diags.Report(LBraceLoc, diag::note_mmap_lbrace_match);
+      Diag(Tok.getLocation(), diag::err_mmap_expected_rbrace);
+      Diag(LBraceLoc, diag::note_mmap_lbrace_match);
       HadError = true;
     }
   }
@@ -784,10 +836,10 @@ ModuleMapFileParser::parseHeaderDecl(MMToken::TokenKind LeadingToken,
 /// exclude-declaration:
 ///   'exclude' identifier
 std::optional<ExcludeDecl>
-ModuleMapFileParser::parseExcludeDecl(clang::SourceLocation LeadingLoc) {
+ModuleMapFileParser::parseExcludeDecl(Loc LeadingLoc) {
   // FIXME: Support string-literal module names here.
   if (!Tok.is(MMToken::Identifier)) {
-    Diags.Report(Tok.getLocation(), diag::err_mmap_missing_exclude_name);
+    Diag(Tok.getLocation(), diag::err_mmap_missing_exclude_name);
     HadError = true;
     return std::nullopt;
   }
@@ -804,12 +856,12 @@ ModuleMapFileParser::parseExcludeDecl(clang::SourceLocation LeadingLoc) {
 ///   umbrella-dir-declaration:
 ///     umbrella string-literal
 std::optional<UmbrellaDirDecl>
-ModuleMapFileParser::parseUmbrellaDirDecl(clang::SourceLocation UmbrellaLoc) {
+ModuleMapFileParser::parseUmbrellaDirDecl(Loc UmbrellaLoc) {
   UmbrellaDirDecl UDD;
   UDD.Location = UmbrellaLoc;
   // Parse the directory name.
   if (!Tok.is(MMToken::StringLiteral)) {
-    Diags.Report(Tok.getLocation(), diag::err_mmap_expected_header)
+    Diag(Tok.getLocation(), diag::err_mmap_expected_header)
         << "umbrella";
     HadError = true;
     return std::nullopt;
@@ -838,8 +890,8 @@ std::optional<LinkDecl> ModuleMapFileParser::parseLinkDecl() {
 
   // Parse the library name
   if (!Tok.is(MMToken::StringLiteral)) {
-    Diags.Report(Tok.getLocation(), diag::err_mmap_expected_library_name)
-        << LD.Framework << SourceRange(LD.Location);
+    Diag(Tok.getLocation(), diag::err_mmap_expected_library_name)
+        << LD.Framework << LocRange(LD.Location);
     HadError = true;
     return std::nullopt;
   }
@@ -849,14 +901,14 @@ std::optional<LinkDecl> ModuleMapFileParser::parseLinkDecl() {
   return std::move(LD);
 }
 
-SourceLocation ModuleMapFileParser::consumeToken() {
-  SourceLocation Result = Tok.getLocation();
+Loc ModuleMapFileParser::consumeToken() {
+  Loc Result = Tok.getLocation();
 
 retry:
   Tok.clear();
   Token LToken;
   L.LexFromRawLexer(LToken);
-  Tok.Location = LToken.getLocation().getRawEncoding();
+  Tok.Location = getOffset(LToken.getLocation());
   switch (LToken.getKind()) {
   case tok::raw_identifier: {
     StringRef RI = LToken.getRawIdentifier();
@@ -921,7 +973,7 @@ retry:
 
   case tok::string_literal: {
     if (LToken.hasUDSuffix()) {
-      Diags.Report(LToken.getLocation(), diag::err_invalid_string_udl);
+      Diag(Loc(getOffset(LToken.getLocation())), diag::err_invalid_string_udl);
       HadError = true;
       goto retry;
     }
@@ -938,7 +990,7 @@ retry:
     uint64_t Value;
     if (StringRef(LToken.getLiteralData(), LToken.getLength())
             .getAsInteger(0, Value)) {
-      Diags.Report(Tok.getLocation(), diag::err_mmap_unknown_token);
+      Diag(Tok.getLocation(), diag::err_mmap_unknown_token);
       HadError = true;
       goto retry;
     }
@@ -971,7 +1023,7 @@ retry:
     [[fallthrough]];
 
   default:
-    Diags.Report(Tok.getLocation(), diag::err_mmap_unknown_token);
+    Diag(Tok.getLocation(), diag::err_mmap_unknown_token);
     HadError = true;
     goto retry;
   }
@@ -1032,7 +1084,7 @@ void ModuleMapFileParser::skipUntil(MMToken::TokenKind K) {
 ///     identifier '.' module-id
 ///
 /// \returns true if an error occurred, false otherwise.
-bool ModuleMapFileParser::parseModuleId(ModuleId &Id) {
+bool ModuleMapFileParser::parseModuleId(modulemap::ModuleId &Id) {
   Id.clear();
   do {
     if (Tok.is(MMToken::Identifier) || Tok.is(MMToken::StringLiteral)) {
@@ -1040,7 +1092,7 @@ bool ModuleMapFileParser::parseModuleId(ModuleId &Id) {
           std::make_pair(std::string(Tok.getString()), Tok.getLocation()));
       consumeToken();
     } else {
-      Diags.Report(Tok.getLocation(), diag::err_mmap_expected_module_name);
+      Diag(Tok.getLocation(), diag::err_mmap_expected_module_name);
       return true;
     }
 
@@ -1070,11 +1122,11 @@ bool ModuleMapFileParser::parseOptionalAttributes(ModuleAttributes &Attrs) {
 
   while (Tok.is(MMToken::LSquare)) {
     // Consume the '['.
-    SourceLocation LSquareLoc = consumeToken();
+    Loc LSquareLoc = consumeToken();
 
     // Check whether we have an attribute name here.
     if (!Tok.is(MMToken::Identifier)) {
-      Diags.Report(Tok.getLocation(), diag::err_mmap_expected_attribute);
+      Diag(Tok.getLocation(), diag::err_mmap_expected_attribute);
       skipUntil(MMToken::RSquare);
       if (Tok.is(MMToken::RSquare))
         consumeToken();
@@ -1109,7 +1161,7 @@ bool ModuleMapFileParser::parseOptionalAttributes(ModuleAttributes &Attrs) {
             .Default(AT_unknown);
     switch (Attribute) {
     case AT_unknown:
-      Diags.Report(Tok.getLocation(), diag::warn_mmap_unknown_attribute)
+      Diag(Tok.getLocation(), diag::warn_mmap_unknown_attribute)
           << Tok.getString();
       break;
 
@@ -1133,8 +1185,8 @@ bool ModuleMapFileParser::parseOptionalAttributes(ModuleAttributes &Attrs) {
 
     // Consume the ']'.
     if (!Tok.is(MMToken::RSquare)) {
-      Diags.Report(Tok.getLocation(), diag::err_mmap_expected_rsquare);
-      Diags.Report(LSquareLoc, diag::note_mmap_lsquare_match);
+      Diag(Tok.getLocation(), diag::err_mmap_expected_rsquare);
+      Diag(LSquareLoc, diag::note_mmap_lsquare_match);
       skipUntil(MMToken::RSquare);
       Error = true;
     }
@@ -1232,12 +1284,35 @@ static void dumpModule(const ModuleDecl &MD, llvm::raw_ostream &out,
 }
 
 void ModuleMapFile::dump(llvm::raw_ostream &out) const {
-  for (const auto &Decl : Decls) {
+  for (const auto &Decl : decls()) {
     std::visit(
         llvm::makeVisitor([&](const ModuleDecl &MD) { dumpModule(MD, out, 0); },
                           [&](const ExternModuleDecl &EMD) {
                             dumpExternModule(EMD, out, 0);
                           }),
         Decl);
+  }
+}
+
+clang::ModuleId
+ModuleMapFile::getModuleId(const modulemap::ModuleId &Id) const {
+  clang::ModuleId Result;
+  Result.reserve(Id.size());
+  for (const auto &Component : Id)
+    Result.push_back({Component.first, getLoc(Component.second)});
+  return Result;
+}
+
+void ModuleMapFile::reportDiagnostics(DiagnosticsEngine &Diags) const {
+  for (const RecordedDiagnostic &D : Contents->Diagnostics) {
+    DiagnosticBuilder DB = Diags.Report(getLoc(D.Location), D.DiagID);
+    for (const RecordedDiagnostic::Arg &A : D.Args)
+      std::visit(llvm::makeVisitor(
+                     [&](const std::string &S) { DB << S; },
+                     [&](int I) { DB << I; }, [&](unsigned I) { DB << I; },
+                     [&](LocRange R) {
+                       DB << SourceRange(getLoc(R.Begin), getLoc(R.End));
+                     }),
+                 A);
   }
 }

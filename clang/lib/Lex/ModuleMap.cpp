@@ -49,10 +49,6 @@ using namespace clang;
 
 #define DEBUG_TYPE "modulemap"
 
-ALWAYS_ENABLED_STATISTIC(NumModuleMapFilesParsed,
-                         "Number of module map files lexed and parsed");
-ALWAYS_ENABLED_STATISTIC(NumModuleMapBytesParsed,
-                         "Number of module map bytes lexed and parsed");
 ALWAYS_ENABLED_STATISTIC(
     NumModuleMapReparses,
     "Number of module map files parsed again in order to load them");
@@ -1526,18 +1522,22 @@ bool ModuleMap::parseModuleMapFile(FileEntryRef File, bool IsSystem,
   }
 
   Diags.Report(diag::remark_mmap_parse) << File.getName();
-  ++NumModuleMapFilesParsed;
-  NumModuleMapBytesParsed += Buffer->getBufferSize();
-  std::optional<modulemap::ModuleMapFile> MaybeMMF = modulemap::parseModuleMap(
-      ID, Dir, SourceMgr, Diags, IsSystem, ImplicitlyDiscovered, nullptr);
+  std::unique_ptr<modulemap::ParsedModuleMapContents> OwnedContents;
+  const modulemap::ParsedModuleMapContents &Contents =
+      getParsedContents(*Buffer, /*StartOffset=*/0, OwnedContents);
+  auto ParsedMMF = std::make_unique<modulemap::ModuleMapFile>(
+      Contents, ID, SourceMgr.getLocForStartOfFile(ID), Dir, IsSystem,
+      ImplicitlyDiscovered);
+  ParsedMMF->reportDiagnostics(Diags);
 
-  if (!MaybeMMF) {
+  if (Contents.Failed) {
     ParsedModuleMap[File] = nullptr;
     return true;
   }
 
-  ParsedModuleMaps.push_back(
-      std::make_unique<modulemap::ModuleMapFile>(std::move(*MaybeMMF)));
+  if (OwnedContents)
+    LocalParsedContents.push_back(std::move(OwnedContents));
+  ParsedModuleMaps.push_back(std::move(ParsedMMF));
   const modulemap::ModuleMapFile &MMF = *ParsedModuleMaps.back();
   std::vector<const modulemap::ExternModuleDecl *> PendingExternalModuleMaps;
   SmallVector<const modulemap::ModuleDecl *, 1> DeclsOfLoadedModules;
@@ -1561,7 +1561,7 @@ bool ModuleMap::parseModuleMapFile(FileEntryRef File, bool IsSystem,
         }
       };
 
-  for (const auto &Decl : MMF.Decls) {
+  for (const auto &Decl : MMF.decls()) {
     std::visit(llvm::makeVisitor(
                    [&](const modulemap::ModuleDecl &MD) {
                      // Only use the first part of the name even for submodules.
@@ -1605,7 +1605,7 @@ bool ModuleMap::parseModuleMapFile(FileEntryRef File, bool IsSystem,
                          HeaderInfo.getHeaderSearchOpts().ModuleMapFileHomeIsCwd
                              ? Dir
                              : EFile->getDir(),
-                         FileID(), EMD->Location);
+                         FileID(), MMF.getLoc(EMD->Location));
     }
   }
 
@@ -1880,6 +1880,9 @@ class ModuleMapLoader {
   DiagnosticsEngine &Diags;
   ModuleMap &Map;
 
+  /// The module map file being loaded.
+  const modulemap::ModuleMapFile &MMF;
+
   /// The current module map file.
   FileID ModuleMapFID;
 
@@ -1932,18 +1935,19 @@ class ModuleMapLoader {
 
   using Attributes = ModuleMap::Attributes;
 
+  /// The location in this compiler instance of a module map location.
+  SourceLocation getLoc(modulemap::Loc L) const { return MMF.getLoc(L); }
+
 public:
   ModuleMapLoader(SourceManager &SourceMgr, DiagnosticsEngine &Diags,
-                  ModuleMap &Map, FileID ModuleMapFID,
-                  DirectoryEntryRef Directory, bool IsSystem,
-                  bool ImplicitlyDiscovered)
-      : SourceMgr(SourceMgr), Diags(Diags), Map(Map),
-        ModuleMapFID(ModuleMapFID), Directory(Directory), IsSystem(IsSystem),
-        ImplicitlyDiscovered(ImplicitlyDiscovered) {}
+                  ModuleMap &Map, const modulemap::ModuleMapFile &MMF)
+      : SourceMgr(SourceMgr), Diags(Diags), Map(Map), MMF(MMF),
+        ModuleMapFID(MMF.ID), Directory(*MMF.Dir), IsSystem(MMF.IsSystem),
+        ImplicitlyDiscovered(MMF.ImplicitlyDiscovered) {}
 
   bool loadModuleDecl(const modulemap::ModuleDecl &MD);
   bool loadExternModuleDecl(const modulemap::ExternModuleDecl &EMD);
-  bool parseAndLoadModuleMapFile(const modulemap::ModuleMapFile &MMF);
+  bool parseAndLoadModuleMapFile();
 };
 
 } // namespace clang
@@ -2010,7 +2014,7 @@ void ModuleMapLoader::handleModuleDecl(const modulemap::ModuleDecl &MD) {
   if (MD.Id.front().first == "*")
     return handleInferredModuleDecl(MD);
 
-  CurrModuleDeclLoc = MD.Location;
+  CurrModuleDeclLoc = getLoc(MD.Location);
 
   // With lazy module map loading, the top-level module may have been declared
   // in a module map file that was parsed, but not loaded, before this one.
@@ -2035,7 +2039,8 @@ void ModuleMapLoader::handleModuleDecl(const modulemap::ModuleDecl &MD) {
         continue;
       }
 
-      Diags.Report(MD.Id[I].second, diag::err_mmap_missing_parent_module)
+      Diags.Report(getLoc(MD.Id[I].second),
+                   diag::err_mmap_missing_parent_module)
           << MD.Id[I].first << (ActiveModule != nullptr)
           << (ActiveModule
                   ? ActiveModule->getTopLevelModule()->getFullModuleName()
@@ -2055,7 +2060,7 @@ void ModuleMapLoader::handleModuleDecl(const modulemap::ModuleDecl &MD) {
   }
 
   StringRef ModuleName = MD.Id.back().first;
-  SourceLocation ModuleNameLoc = MD.Id.back().second;
+  SourceLocation ModuleNameLoc = getLoc(MD.Id.back().second);
 
   // Determine whether this (sub)module has already been defined.
   Module *ShadowingModule = nullptr;
@@ -2164,7 +2169,7 @@ void ModuleMapLoader::handleModuleDecl(const modulemap::ModuleDecl &MD) {
       !Diags.isIgnored(diag::warn_mmap_mismatched_private_module_name,
                        StartLoc) &&
       ActiveModule->ModuleMapIsPrivate)
-    diagnosePrivateModules(MD.Location);
+    diagnosePrivateModules(getLoc(MD.Location));
 
   for (const modulemap::Decl &Decl : MD.Decls) {
     std::visit(
@@ -2189,7 +2194,7 @@ void ModuleMapLoader::handleModuleDecl(const modulemap::ModuleDecl &MD) {
             },
             [&](const modulemap::ConflictDecl &CD) { handleConflict(CD); },
             [&](const modulemap::ExcludeDecl &ED) {
-              Diags.Report(ED.Location, diag::err_mmap_expected_member);
+              Diags.Report(getLoc(ED.Location), diag::err_mmap_expected_member);
             }),
         Decl);
   }
@@ -2235,7 +2240,7 @@ void ModuleMapLoader::handleExternModuleDecl(
         Map.HeaderInfo.getHeaderSearchOpts().ModuleMapFileHomeIsCwd
             ? Directory
             : File->getDir(),
-        FileID(), nullptr, EMD.Location);
+        FileID(), nullptr, getLoc(EMD.Location));
 }
 
 /// Whether to add the requirement \p Feature to the module \p M.
@@ -2306,7 +2311,7 @@ void ModuleMapLoader::handleHeaderDecl(const modulemap::HeaderDecl &HD) {
 
   Module::UnresolvedHeaderDirective Header;
   Header.FileName = HD.Path;
-  Header.FileNameLoc = HD.PathLoc;
+  Header.FileNameLoc = getLoc(HD.PathLoc);
   Header.IsUmbrella = HD.Umbrella;
   Header.Kind = Map.headerRoleToKind(Role);
 
@@ -2323,7 +2328,7 @@ void ModuleMapLoader::handleHeaderDecl(const modulemap::HeaderDecl &HD) {
     SmallString<128> NormalizedPath(HD.Path);
     llvm::sys::path::remove_dots(NormalizedPath, /*remove_dot_dot=*/true);
     if (NormalizedPath.starts_with(".."))
-      Diags.Report(HD.PathLoc, diag::warn_mmap_path_outside_directory);
+      Diags.Report(getLoc(HD.PathLoc), diag::warn_mmap_path_outside_directory);
   }
 
   if (HD.Size)
@@ -2358,7 +2363,7 @@ void ModuleMapLoader::handleUmbrellaDirDecl(
 
   // Check whether we already have an umbrella.
   if (!std::holds_alternative<std::monostate>(ActiveModule->Umbrella)) {
-    Diags.Report(UDD.Location, diag::err_mmap_umbrella_clash)
+    Diags.Report(getLoc(UDD.Location), diag::err_mmap_umbrella_clash)
         << ActiveModule->getFullModuleName();
     HadError = true;
     return;
@@ -2368,7 +2373,8 @@ void ModuleMapLoader::handleUmbrellaDirDecl(
     SmallString<128> NormalizedPath(UDD.Path);
     llvm::sys::path::remove_dots(NormalizedPath, /*remove_dot_dot=*/true);
     if (NormalizedPath.starts_with(".."))
-      Diags.Report(UDD.Location, diag::warn_mmap_path_outside_directory);
+      Diags.Report(getLoc(UDD.Location),
+                   diag::warn_mmap_path_outside_directory);
   }
 
   // Look for this file.
@@ -2383,7 +2389,7 @@ void ModuleMapLoader::handleUmbrellaDirDecl(
   }
 
   if (!Dir) {
-    Diags.Report(UDD.Location, diag::warn_mmap_umbrella_dir_not_found)
+    Diags.Report(getLoc(UDD.Location), diag::warn_mmap_umbrella_dir_not_found)
         << DirName;
     return;
   }
@@ -2415,7 +2421,7 @@ void ModuleMapLoader::handleUmbrellaDirDecl(
   }
 
   if (Module *OwningModule = Map.UmbrellaDirs[*Dir]) {
-    Diags.Report(UDD.Location, diag::err_mmap_umbrella_clash)
+    Diags.Report(getLoc(UDD.Location), diag::err_mmap_umbrella_clash)
         << OwningModule->getFullModuleName();
     HadError = true;
     return;
@@ -2423,11 +2429,12 @@ void ModuleMapLoader::handleUmbrellaDirDecl(
 
   // Record this umbrella directory.
   Map.setUmbrellaDirAsWritten(ActiveModule, *Dir, DirNameAsWritten, DirName,
-                              UDD.Location);
+                              getLoc(UDD.Location));
 }
 
 void ModuleMapLoader::handleExportDecl(const modulemap::ExportDecl &ED) {
-  Module::UnresolvedExportDecl Unresolved = {ED.Location, ED.Id, ED.Wildcard};
+  Module::UnresolvedExportDecl Unresolved = {
+      getLoc(ED.Location), MMF.getModuleId(ED.Id), ED.Wildcard};
   ActiveModule->UnresolvedExports.push_back(Unresolved);
 }
 
@@ -2436,10 +2443,11 @@ void ModuleMapLoader::handleExportAsDecl(const modulemap::ExportAsDecl &EAD) {
 
   if (!ActiveModule->ExportAsModule.empty()) {
     if (ActiveModule->ExportAsModule == ModName.first) {
-      Diags.Report(ModName.second, diag::warn_mmap_redundant_export_as)
+      Diags.Report(getLoc(ModName.second), diag::warn_mmap_redundant_export_as)
           << ActiveModule->Name << ModName.first;
     } else {
-      Diags.Report(ModName.second, diag::err_mmap_conflicting_export_as)
+      Diags.Report(getLoc(ModName.second),
+                   diag::err_mmap_conflicting_export_as)
           << ActiveModule->Name << ActiveModule->ExportAsModule
           << ModName.first;
     }
@@ -2451,9 +2459,9 @@ void ModuleMapLoader::handleExportAsDecl(const modulemap::ExportAsDecl &EAD) {
 
 void ModuleMapLoader::handleUseDecl(const modulemap::UseDecl &UD) {
   if (ActiveModule->Parent)
-    Diags.Report(UD.Location, diag::err_mmap_use_decl_submodule);
+    Diags.Report(getLoc(UD.Location), diag::err_mmap_use_decl_submodule);
   else
-    ActiveModule->UnresolvedDirectUses.push_back(UD.Id);
+    ActiveModule->UnresolvedDirectUses.push_back(MMF.getModuleId(UD.Id));
 }
 
 void ModuleMapLoader::handleLinkDecl(const modulemap::LinkDecl &LD) {
@@ -2464,7 +2472,7 @@ void ModuleMapLoader::handleLinkDecl(const modulemap::LinkDecl &LD) {
 void ModuleMapLoader::handleConfigMacros(
     const modulemap::ConfigMacrosDecl &CMD) {
   if (ActiveModule->Parent) {
-    Diags.Report(CMD.Location, diag::err_mmap_config_macro_submodule);
+    Diags.Report(getLoc(CMD.Location), diag::err_mmap_config_macro_submodule);
     return;
   }
 
@@ -2480,7 +2488,7 @@ void ModuleMapLoader::handleConfigMacros(
 void ModuleMapLoader::handleConflict(const modulemap::ConflictDecl &CD) {
   Module::UnresolvedConflict Conflict;
 
-  Conflict.Id = CD.Id;
+  Conflict.Id = MMF.getModuleId(CD.Id);
   Conflict.Message = CD.Message;
 
   // FIXME: when we move to C++20 we should consider using emplace_back
@@ -2489,7 +2497,7 @@ void ModuleMapLoader::handleConflict(const modulemap::ConflictDecl &CD) {
 
 void ModuleMapLoader::handleInferredModuleDecl(
     const modulemap::ModuleDecl &MD) {
-  SourceLocation StarLoc = MD.Id.front().second;
+  SourceLocation StarLoc = getLoc(MD.Id.front().second);
 
   // Inferred modules must be submodules.
   if (!ActiveModule && !MD.Framework) {
@@ -2541,14 +2549,14 @@ void ModuleMapLoader::handleInferredModuleDecl(
     std::visit(
         llvm::makeVisitor(
             [&](const auto &Other) {
-              Diags.Report(Other.Location,
+              Diags.Report(getLoc(Other.Location),
                            diag::err_mmap_expected_inferred_member)
                   << (ActiveModule != nullptr);
             },
             [&](const modulemap::ExcludeDecl &ED) {
               // Only inferred frameworks can have exclude decls
               if (ActiveModule) {
-                Diags.Report(ED.Location,
+                Diags.Report(getLoc(ED.Location),
                              diag::err_mmap_expected_inferred_member)
                     << (ActiveModule != nullptr);
                 HadError = true;
@@ -2560,7 +2568,7 @@ void ModuleMapLoader::handleInferredModuleDecl(
             [&](const modulemap::ExportDecl &ED) {
               // Only inferred submodules can have export decls
               if (!ActiveModule) {
-                Diags.Report(ED.Location,
+                Diags.Report(getLoc(ED.Location),
                              diag::err_mmap_expected_inferred_member)
                     << (ActiveModule != nullptr);
                 HadError = true;
@@ -2570,7 +2578,7 @@ void ModuleMapLoader::handleInferredModuleDecl(
               if (ED.Wildcard && ED.Id.size() == 0)
                 ActiveModule->InferExportWildcard = true;
               else
-                Diags.Report(ED.Id.front().second,
+                Diags.Report(getLoc(ED.Id.front().second),
                              diag::err_mmap_expected_export_wildcard);
             }),
         Decl);
@@ -2588,9 +2596,8 @@ bool ModuleMapLoader::loadExternModuleDecl(
   return HadError;
 }
 
-bool ModuleMapLoader::parseAndLoadModuleMapFile(
-    const modulemap::ModuleMapFile &MMF) {
-  for (const auto &Decl : MMF.Decls) {
+bool ModuleMapLoader::parseAndLoadModuleMapFile() {
+  for (const auto &Decl : MMF.decls()) {
     std::visit(
         llvm::makeVisitor(
             [&](const modulemap::ModuleDecl &MD) { handleModuleDecl(MD); },
@@ -2641,9 +2648,16 @@ Module *ModuleMap::findOrLoadModule(StringRef Name) {
 
 bool ModuleMap::loadParsedModuleDecl(const modulemap::ModuleMapFile &MMF,
                                      const modulemap::ModuleDecl &MD) {
-  ModuleMapLoader Loader(SourceMgr, Diags, *this, MMF.ID, *MMF.Dir,
-                         MMF.IsSystem, MMF.ImplicitlyDiscovered);
+  ModuleMapLoader Loader(SourceMgr, Diags, *this, MMF);
   return Loader.loadModuleDecl(MD);
+}
+
+const modulemap::ParsedModuleMapContents &ModuleMap::getParsedContents(
+    llvm::MemoryBufferRef Buffer, unsigned StartOffset,
+    std::unique_ptr<modulemap::ParsedModuleMapContents> &OwnedContents) {
+  OwnedContents = modulemap::parseModuleMapContents(Buffer, StartOffset,
+                                                    /*CopyBuffer=*/false);
+  return *OwnedContents;
 }
 
 bool ModuleMap::parseAndLoadModuleMapFile(FileEntryRef File, bool IsSystem,
@@ -2679,19 +2693,25 @@ bool ModuleMap::parseAndLoadModuleMapFile(FileEntryRef File, bool IsSystem,
   assert((!Offset || *Offset <= Buffer->getBufferSize()) &&
          "invalid buffer offset");
 
-  ++NumModuleMapFilesParsed;
-  NumModuleMapBytesParsed +=
-      Buffer->getBufferSize() - (Offset ? *Offset : 0);
   if (ParsedModuleMap.lookup(File))
     ++NumModuleMapReparses;
-  std::optional<modulemap::ModuleMapFile> MMF = modulemap::parseModuleMap(
-      ID, Dir, SourceMgr, Diags, IsSystem, ImplicitlyDiscovered, Offset);
+  std::unique_ptr<modulemap::ParsedModuleMapContents> OwnedContents;
+  const modulemap::ParsedModuleMapContents &Contents =
+      getParsedContents(*Buffer, Offset ? *Offset : 0, OwnedContents);
+  if (Offset)
+    *Offset = Contents.EndOffset;
+  auto MMF = std::make_unique<modulemap::ModuleMapFile>(
+      Contents, ID, SourceMgr.getLocForStartOfFile(ID), Dir, IsSystem,
+      ImplicitlyDiscovered);
+  MMF->reportDiagnostics(Diags);
+
   bool Result = false;
-  if (MMF) {
+  SourceLocation Start;
+  if (!Contents.Failed) {
+    Start = MMF->getStart();
     Diags.Report(diag::remark_mmap_load) << File.getName();
-    ModuleMapLoader Loader(SourceMgr, Diags, *this, ID, Dir, IsSystem,
-                           ImplicitlyDiscovered);
-    Result = Loader.parseAndLoadModuleMapFile(*MMF);
+    ModuleMapLoader Loader(SourceMgr, Diags, *this, *MMF);
+    Result = Loader.parseAndLoadModuleMapFile();
 
     // Also record that this was parsed if it wasn't previously. This is used
     // for diagnostics.
@@ -2699,8 +2719,9 @@ bool ModuleMap::parseAndLoadModuleMapFile(FileEntryRef File, bool IsSystem,
                    const modulemap::ModuleMapFile *>::iterator PKnown =
         ParsedModuleMap.find(File);
     if (PKnown == ParsedModuleMap.end()) {
-      ParsedModuleMaps.push_back(
-          std::make_unique<modulemap::ModuleMapFile>(std::move(*MMF)));
+      if (OwnedContents)
+        LocalParsedContents.push_back(std::move(OwnedContents));
+      ParsedModuleMaps.push_back(std::move(MMF));
       ParsedModuleMap[File] = &*ParsedModuleMaps.back();
     }
   }
@@ -2709,7 +2730,7 @@ bool ModuleMap::parseAndLoadModuleMapFile(FileEntryRef File, bool IsSystem,
   // Notify callbacks that we observed it.
   // FIXME: We should only report module maps that were actually used.
   for (const auto &Cb : Callbacks)
-    Cb->moduleMapFileRead(MMF ? MMF->Start : SourceLocation(), File, IsSystem);
+    Cb->moduleMapFileRead(Start, File, IsSystem);
 
   return Result;
 }

@@ -1789,7 +1789,7 @@ void HeaderSearch::processModuleMapForIndex(const modulemap::ModuleMapFile &MMF,
                                             DirectoryEntryRef MMDir,
                                             StringRef PathPrefix,
                                             ModuleMapDirectoryState &MMState) {
-  for (const auto &Decl : MMF.Decls) {
+  for (const auto &Decl : MMF.decls()) {
     std::visit(llvm::makeVisitor(
                    [&](const modulemap::ModuleDecl &MD) {
                      processModuleDeclForIndex(MD, MD.Id.front().first, MMDir,
