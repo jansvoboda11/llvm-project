@@ -1663,12 +1663,26 @@ void HeaderSearch::buildModuleMapIndex(DirectoryEntryRef Dir,
     processModuleMapForIndex(*ParsedPrivateMM, Dir, "", MMState);
 }
 
+/// Normalize a relative path used as a key in the module map index. Eager
+/// loading matches headers by FileEntry, so the index must not miss headers
+/// that are spelled differently in the module map and in the include: collapse
+/// `.` and `..` components and ignore case (the file system may be
+/// case-insensitive). Over-approximating matches is harmless, as it only causes
+/// additional modules to be loaded, and the owning module is still determined
+/// by FileEntry in ModuleMap::findModuleForHeader().
+static void normalizeModuleMapIndexPath(SmallVectorImpl<char> &Path) {
+  llvm::sys::path::remove_dots(Path, /*remove_dot_dot=*/true);
+  llvm::sys::path::native(Path);
+  for (char &C : Path)
+    C = llvm::toLower(C);
+}
+
 void HeaderSearch::addToModuleMapIndex(StringRef RelPath, StringRef ModuleName,
                                        StringRef PathPrefix,
                                        ModuleMapDirectoryState &MMState) {
   SmallString<128> RelFromRootPath(PathPrefix);
   llvm::sys::path::append(RelFromRootPath, RelPath);
-  llvm::sys::path::native(RelFromRootPath);
+  normalizeModuleMapIndexPath(RelFromRootPath);
   MMState.HeaderToModules[RelFromRootPath].push_back(ModuleName);
 }
 
@@ -1717,7 +1731,7 @@ void HeaderSearch::processModuleDeclForIndex(const modulemap::ModuleDecl &MD,
       [&](const modulemap::UmbrellaDirDecl &UDD) {
         SmallString<128> FullPath(PathPrefix);
         llvm::sys::path::append(FullPath, UDD.Path);
-        llvm::sys::path::native(FullPath);
+        normalizeModuleMapIndexPath(FullPath);
         MMState.UmbrellaDirModules.push_back(
             std::make_pair(std::string(FullPath), ModuleName));
       },
@@ -1770,8 +1784,12 @@ static StringRef computeRelativePath(StringRef FileName, StringRef DirPath) {
 }
 
 SmallVector<StringRef, 1> HeaderSearch::findMatchingModulesInIndex(
-    StringRef RelativePath, const ModuleMapDirectoryState &MMState) const {
+    StringRef RelativePathAsWritten,
+    const ModuleMapDirectoryState &MMState) const {
   SmallVector<StringRef, 1> Modules;
+  SmallString<128> NormalizedPath(RelativePathAsWritten);
+  normalizeModuleMapIndexPath(NormalizedPath);
+  StringRef RelativePath = NormalizedPath;
 
   // Check for exact matches in cache.
   auto CachedMods = MMState.HeaderToModules.find(RelativePath);
@@ -1780,7 +1798,7 @@ SmallVector<StringRef, 1> HeaderSearch::findMatchingModulesInIndex(
 
   // Check umbrella directories.
   for (const auto &UmbrellaDir : MMState.UmbrellaDirModules) {
-    if (RelativePath.starts_with(UmbrellaDir.first) || UmbrellaDir.first == ".")
+    if (RelativePath.starts_with(UmbrellaDir.first))
       Modules.push_back(UmbrellaDir.second);
   }
 
