@@ -303,7 +303,7 @@ private:
   /// if the export could not be resolved.
   Module::ExportDecl
   resolveExport(Module *Mod, const Module::UnresolvedExportDecl &Unresolved,
-                bool Complain) const;
+                bool Complain);
 
   /// Resolve the given module id to an actual module.
   ///
@@ -316,7 +316,7 @@ private:
   ///
   /// \returns The resolved module, or null if the module-id could not be
   /// resolved.
-  Module *resolveModuleId(const ModuleId &Id, Module *Mod, bool Complain) const;
+  Module *resolveModuleId(const ModuleId &Id, Module *Mod, bool Complain);
 
   /// Add an unresolved header to a module.
   ///

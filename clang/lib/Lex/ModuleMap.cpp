@@ -108,7 +108,7 @@ bool ModuleMap::isModular(ModuleHeaderRole Role) {
 Module::ExportDecl
 ModuleMap::resolveExport(Module *Mod,
                          const Module::UnresolvedExportDecl &Unresolved,
-                         bool Complain) const {
+                         bool Complain) {
   // We may have just a wildcard.
   if (Unresolved.Id.empty()) {
     assert(Unresolved.Wildcard && "Invalid unresolved export");
@@ -124,9 +124,14 @@ ModuleMap::resolveExport(Module *Mod,
 }
 
 Module *ModuleMap::resolveModuleId(const ModuleId &Id, Module *Mod,
-                                   bool Complain) const {
+                                   bool Complain) {
   // Find the starting module.
   Module *Context = lookupModuleUnqualified(Id[0].first, Mod);
+  // The top-level module may be declared in a module map that was only
+  // parsed (with -fmodules-lazy-load-module-maps); eager loading would have
+  // loaded it together with the rest of that module map.
+  if (!Context)
+    Context = findOrLoadModule(Id[0].first);
   if (!Context) {
     if (Complain)
       Diags.Report(Id[0].second, diag::err_mmap_missing_module_unqualified)
