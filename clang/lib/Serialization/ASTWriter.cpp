@@ -3265,7 +3265,13 @@ void ASTWriter::WriteSubmodules(Module *WritingModule, ASTContext *Context) {
       for (const auto &E : Mod->Exports) {
         // FIXME: This may fail; we don't require that all exported modules
         // are local or imported.
-        Record.push_back(getSubmoduleID(E.first));
+        unsigned ID = getSubmoduleID(E.first);
+        // Don't let ID 0 of an unknown module turn a restricted wildcard into
+        // an unrestricted one. Since all imported modules are known, a wildcard
+        // restricted to an unknown module doesn't export anything.
+        if (!ID && E.first)
+          continue;
+        Record.push_back(ID);
         Record.push_back(E.second);
       }
       Stream.EmitRecord(SUBMODULE_EXPORTS, Record);
