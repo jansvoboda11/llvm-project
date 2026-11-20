@@ -32,6 +32,18 @@ module third {}
 // RUN:   | %scan-deps-filter --fields=clang-modulemap-file,command-line,context-hash,file-deps,link-libraries,name,clang-context-hash,clang-module-deps,input-file \
 // RUN:   | FileCheck %s -DPREFIX=%/t
 
+// Lazily loading module maps must produce the same result. In particular, the
+// extern module map must be treated as a child of the module map that
+// references it, and not be reported as an affecting module map on its own.
+// RUN: rm -rf %t-lazy
+// RUN: split-file %s %t-lazy
+// RUN: sed -e "s|DIR|%/t-lazy|g" -e "s|-fmodules |-fmodules -Xclang -fmodules-lazy-load-module-maps |" \
+// RUN:   %t-lazy/cdb.json.template > %t-lazy/cdb.json
+// RUN: clang-scan-deps -compilation-database %t-lazy/cdb.json -format experimental-full > %t-lazy/result.json
+// RUN: cat %t-lazy/result.json | sed 's:\\\\\?:/:g' \
+// RUN:   | %scan-deps-filter --fields=clang-modulemap-file,command-line,context-hash,file-deps,link-libraries,name,clang-context-hash,clang-module-deps,input-file \
+// RUN:   | FileCheck %s -DPREFIX=%/t-lazy
+
 // CHECK:       {
 // CHECK-NEXT:   "modules": [
 // CHECK-NEXT:     {

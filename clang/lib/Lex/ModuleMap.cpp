@@ -1560,18 +1560,27 @@ bool ModuleMap::parseModuleMapFile(FileEntryRef File, bool IsSystem,
   }
 
   for (const modulemap::ExternModuleDecl *EMD : PendingExternalModuleMaps) {
+    // Keep this in sync with ModuleMapLoader::handleExternModuleDecl, which
+    // loads the same file if the module map is loaded eagerly. In particular,
+    // the extern module map must be entered as included from the extern
+    // declaration so that it is treated as a child of this module map (e.g.
+    // when computing affecting module maps).
     StringRef FileNameRef = EMD->Path;
     SmallString<128> ModuleMapFileName;
     if (llvm::sys::path::is_relative(FileNameRef)) {
       ModuleMapFileName += Dir.getName();
       llvm::sys::path::append(ModuleMapFileName, EMD->Path);
+      llvm::sys::path::remove_dots(ModuleMapFileName, /*remove_dot_dot=*/true);
       FileNameRef = ModuleMapFileName;
     }
 
     if (auto EFile =
             SourceMgr.getFileManager().getOptionalFileRef(FileNameRef)) {
       parseModuleMapFile(*EFile, IsSystem, ImplicitlyDiscovered,
-                         EFile->getDir(), FileID(), ExternModuleLoc);
+                         HeaderInfo.getHeaderSearchOpts().ModuleMapFileHomeIsCwd
+                             ? Dir
+                             : EFile->getDir(),
+                         FileID(), EMD->Location);
     }
   }
 
