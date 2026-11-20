@@ -17,6 +17,7 @@
 #include "clang/Tooling/JSONCompilationDatabase.h"
 #include "clang/Tooling/Tooling.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Statistic.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Driver.h"
@@ -103,6 +104,7 @@ static std::string LogPath;
 static bool Verbose;
 static bool AsyncScanModules;
 static bool PrintTiming;
+static bool PrintStatistics;
 static bool EmitVisibleModules;
 static llvm::BumpPtrAllocator Alloc;
 static llvm::StringSaver Saver{Alloc};
@@ -255,6 +257,10 @@ static void ParseArgs(int argc, char **argv) {
   }
 
   PrintTiming = Args.hasArg(OPT_print_timing);
+
+  PrintStatistics = Args.hasArg(OPT_print_statistics);
+  if (PrintStatistics)
+    llvm::EnableStatistics(/*DoPrintOnExit=*/false);
 
   EmitVisibleModules = Args.hasArg(OPT_emit_visible_modules);
 
@@ -1219,6 +1225,9 @@ int clang_scan_deps_main(int argc, char **argv, const llvm::ToolContext &) {
                  << NumGetRealPathCalls << " getRealPath() calls\n"
                  << NumExistsCalls << " exists() calls\n"
                  << NumIsLocalCalls << " isLocal() calls\n";
+
+  if (PrintStatistics)
+    llvm::PrintStatistics(llvm::errs());
 
   if (PrintTiming) {
     llvm::errs() << "wall time [s]\t"

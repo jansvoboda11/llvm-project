@@ -46,6 +46,7 @@ def deprecated_driver_command : F<"deprecated-driver-command", "use a single dri
 defm resource_dir_recipe : Eq<"resource-dir-recipe", "How to produce missing '-resource-dir' argument">;
 
 def print_timing : F<"print-timing", "Print timing information">;
+def print_statistics : F<"print-statistics", "Print statistics">, Flags<[HelpHidden]>;
 
 def emit_visible_modules
     : F<"emit-visible-modules", "emit visible modules in primary output">;

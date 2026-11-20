@@ -29,6 +29,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/Statistic.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -45,6 +46,16 @@
 #include <utility>
 
 using namespace clang;
+
+#define DEBUG_TYPE "modulemap"
+
+ALWAYS_ENABLED_STATISTIC(NumModuleMapFilesParsed,
+                         "Number of module map files lexed and parsed");
+ALWAYS_ENABLED_STATISTIC(NumModuleMapBytesParsed,
+                         "Number of module map bytes lexed and parsed");
+ALWAYS_ENABLED_STATISTIC(
+    NumModuleMapReparses,
+    "Number of module map files parsed again in order to load them");
 
 static constexpr llvm::StringRef kPrivateModuleSuffix = "_Private";
 
@@ -1515,6 +1526,8 @@ bool ModuleMap::parseModuleMapFile(FileEntryRef File, bool IsSystem,
   }
 
   Diags.Report(diag::remark_mmap_parse) << File.getName();
+  ++NumModuleMapFilesParsed;
+  NumModuleMapBytesParsed += Buffer->getBufferSize();
   std::optional<modulemap::ModuleMapFile> MaybeMMF = modulemap::parseModuleMap(
       ID, Dir, SourceMgr, Diags, IsSystem, ImplicitlyDiscovered, nullptr);
 
@@ -2666,6 +2679,11 @@ bool ModuleMap::parseAndLoadModuleMapFile(FileEntryRef File, bool IsSystem,
   assert((!Offset || *Offset <= Buffer->getBufferSize()) &&
          "invalid buffer offset");
 
+  ++NumModuleMapFilesParsed;
+  NumModuleMapBytesParsed +=
+      Buffer->getBufferSize() - (Offset ? *Offset : 0);
+  if (ParsedModuleMap.lookup(File))
+    ++NumModuleMapReparses;
   std::optional<modulemap::ModuleMapFile> MMF = modulemap::parseModuleMap(
       ID, Dir, SourceMgr, Diags, IsSystem, ImplicitlyDiscovered, Offset);
   bool Result = false;
