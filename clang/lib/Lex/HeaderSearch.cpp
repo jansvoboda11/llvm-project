@@ -1877,6 +1877,25 @@ bool HeaderSearch::hasModuleMap(StringRef FileName,
     auto ModulesToLoad =
         findMatchingModulesInIndex(RelativePathNative, MMState);
 
+    // Eager loading matches headers by file, so a header reached through a
+    // symlink (e.g. `pthread.h -> pthread/pthread.h`) is found if the module
+    // map lists the symlink's target. Do the same by also trying the real path
+    // of the header relative to the real path of this directory, unless the
+    // header is listed explicitly under the path it was included with.
+    SmallString<128> NormalizedPath(RelativePathNative);
+    normalizeModuleMapIndexPath(NormalizedPath);
+    if (!MMState.HeaderToModules.contains(NormalizedPath)) {
+      llvm::vfs::FileSystem &FS = FileMgr.getVirtualFileSystem();
+      SmallString<256> RealFile, RealDir;
+      if (!FS.getRealPath(FileName, RealFile) &&
+          !FS.getRealPath(DirName, RealDir)) {
+        StringRef RealRelativePath = computeRelativePath(RealFile, RealDir);
+        if (!RealRelativePath.empty() && RealRelativePath != RelativePath)
+          ModulesToLoad.append(
+              findMatchingModulesInIndex(RealRelativePath, MMState));
+      }
+    }
+
     // Load all matching modules.
     for (StringRef ModName : ModulesToLoad)
       ModMap.findOrLoadModule(ModName);
