@@ -2057,6 +2057,13 @@ bool HeaderSearch::findUsableModuleForHeader(
     //       relies on A1/module.modulemap being loaded even though we already
     //       know which module the header belongs to.
     hasModuleMap(File.getNameAsRequested(), Root, IsSystemHeaderDir);
+    // With eager loading, every module declared in a module map file that was
+    // found so far is loaded, so the header may belong to any of them, even
+    // if their module map file isn't in the header's directory hierarchy (e.g.
+    // `header "../include/a.h"`, or a header found relative to the includer
+    // below the search directory).
+    if (HSOpts.LazyLoadModuleMaps)
+      ModMap.loadParsedModulesForHeader(File);
     ModuleMap::KnownHeader Module =
         findModuleForHeader(File, /*AllowTextual=*/true);
     diagnoseUncoveredSymlink(File, Module, Root);

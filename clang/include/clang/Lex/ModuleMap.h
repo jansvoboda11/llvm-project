@@ -293,6 +293,21 @@ private:
   /// loaded by findOrLoadModule().
   llvm::StringSet<> ParsedModulesBeingLoaded;
 
+  /// Index of the headers declared by parsed module map files, used to load
+  /// the modules that may own a header without loading whole module map
+  /// files. Maps the lowercased file name of each header to the names of the
+  /// top-level modules that declare it.
+  llvm::StringMap<SmallVector<StringRef, 1>> ParsedHeaderNameIndex;
+
+  /// Maps normalized, lowercased directory paths of umbrella directories and
+  /// umbrella headers declared by parsed module map files to the names of
+  /// the top-level modules that declare them.
+  llvm::StringMap<SmallVector<StringRef, 1>> ParsedUmbrellaDirIndex;
+
+  /// Add the headers declared by \p MD to the indices above.
+  void indexParsedModuleDecl(const modulemap::ModuleDecl &MD,
+                             StringRef TopLevelName, StringRef HeaderDir);
+
   /// Resolve the given export declaration into an actual export
   /// declaration.
   ///
@@ -526,6 +541,13 @@ public:
   Module *findModule(StringRef Name) const;
 
   Module *findOrLoadModule(StringRef Name);
+
+  /// Load all modules declared in parsed, but not yet loaded, module map files
+  /// that may own \p File, i.e. that declare a header with the same file name
+  /// or an umbrella directory containing it. This makes the set of modules a
+  /// header may belong to independent of whether the module map files were
+  /// loaded eagerly or lazily.
+  void loadParsedModulesForHeader(FileEntryRef File);
 
 private:
   /// Load a single top-level module declaration from a parsed module map.

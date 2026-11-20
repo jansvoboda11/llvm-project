@@ -1557,6 +1557,10 @@ bool ModuleMap::parseModuleMapFile(FileEntryRef File, bool IsSystem,
                      StringRef TopLevelName = MD.Id.front().first;
                      auto &ModuleDecls = ParsedModules[TopLevelName];
                      ModuleDecls.push_back(std::pair(&MMF, &MD));
+                     SmallString<128> HeaderDir(Dir.getName());
+                     if (MD.Framework)
+                       llvm::sys::path::append(HeaderDir, "Headers");
+                     indexParsedModuleDecl(MD, TopLevelName, HeaderDir);
                      if (Modules.contains(TopLevelName))
                        DeclsOfLoadedModules.push_back(&MD);
                      CollectExternDecls(MD);
@@ -1609,6 +1613,82 @@ bool ModuleMap::parseModuleMapFile(FileEntryRef File, bool IsSystem,
     Cb->moduleMapFileRead(SourceLocation(), File, IsSystem);
 
   return false;
+}
+
+/// Normalize a path used as a key in the parsed header indices. Headers are
+/// matched by file name rather than by file, so ignore case (the file system may
+/// be case-insensitive) and dots. Over-approximating only loads additional
+/// modules; the owner of a header is still determined by FileEntry.
+static void normalizeParsedHeaderIndexKey(SmallVectorImpl<char> &Path) {
+  llvm::sys::path::remove_dots(Path, /*remove_dot_dot=*/true);
+  llvm::sys::path::native(Path);
+  for (char &C : Path)
+    C = llvm::toLower(C);
+}
+
+void ModuleMap::indexParsedModuleDecl(const modulemap::ModuleDecl &MD,
+                                      StringRef TopLevelName,
+                                      StringRef HeaderDir) {
+  auto AddUmbrellaDir = [&](StringRef Path) {
+    SmallString<128> Key(HeaderDir);
+    llvm::sys::path::append(Key, Path);
+    SourceMgr.getFileManager().makeAbsolutePath(Key);
+    normalizeParsedHeaderIndexKey(Key);
+    ParsedUmbrellaDirIndex[Key].push_back(TopLevelName);
+  };
+  for (const auto &Decl : MD.Decls) {
+    if (const auto *HD = std::get_if<modulemap::HeaderDecl>(&Decl)) {
+      if (HD->Umbrella) {
+        AddUmbrellaDir(llvm::sys::path::parent_path(HD->Path));
+        continue;
+      }
+      SmallString<64> Key(llvm::sys::path::filename(HD->Path));
+      normalizeParsedHeaderIndexKey(Key);
+      ParsedHeaderNameIndex[Key].push_back(TopLevelName);
+    } else if (const auto *UDD = std::get_if<modulemap::UmbrellaDirDecl>(&Decl)) {
+      AddUmbrellaDir(UDD->Path);
+    } else if (const auto *SubMD = std::get_if<modulemap::ModuleDecl>(&Decl)) {
+      // Inferred submodules (module *) don't declare headers.
+      if (SubMD->Id.front().first != "*")
+        indexParsedModuleDecl(*SubMD, TopLevelName, HeaderDir);
+    }
+  }
+}
+
+void ModuleMap::loadParsedModulesForHeader(FileEntryRef File) {
+  if (ParsedHeaderNameIndex.empty() && ParsedUmbrellaDirIndex.empty())
+    return;
+
+  SmallVector<StringRef, 4> Names;
+  auto Collect = [&](StringRef Path) {
+    if (Path.empty())
+      return;
+    SmallString<128> Key(llvm::sys::path::filename(Path));
+    normalizeParsedHeaderIndexKey(Key);
+    auto It = ParsedHeaderNameIndex.find(Key);
+    if (It != ParsedHeaderNameIndex.end())
+      Names.append(It->second.begin(), It->second.end());
+    if (ParsedUmbrellaDirIndex.empty())
+      return;
+    SmallString<256> Dir(Path);
+    SourceMgr.getFileManager().makeAbsolutePath(Dir);
+    normalizeParsedHeaderIndexKey(Dir);
+    for (StringRef D = llvm::sys::path::parent_path(Dir); !D.empty();
+         D = llvm::sys::path::parent_path(D)) {
+      auto It = ParsedUmbrellaDirIndex.find(D);
+      if (It != ParsedUmbrellaDirIndex.end())
+        Names.append(It->second.begin(), It->second.end());
+    }
+  };
+  Collect(File.getNameAsRequested());
+  if (File.getName() != File.getNameAsRequested())
+    Collect(File.getName());
+  StringRef RealPath = File.getFileEntry().tryGetRealPathName();
+  if (RealPath != File.getName())
+    Collect(RealPath);
+
+  for (StringRef Name : Names)
+    findOrLoadModule(Name);
 }
 
 void ModuleMap::loadAllParsedModules() {
