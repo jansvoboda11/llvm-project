@@ -952,7 +952,7 @@ Module *ModuleMap::findOrInferSubmodule(Module *Parent, StringRef Name) {
     return nullptr;
   Module *Result = new (ModulesAlloc.Allocate())
       Module(ModuleConstructorTag{}, Name, SourceLocation(), Parent, false,
-             Parent->InferExplicitSubmodules, 0);
+             Parent->InferExplicitSubmodules, NumCreatedModules++);
   Result->InferExplicitSubmodules = Parent->InferExplicitSubmodules;
   Result->InferSubmodules = Parent->InferSubmodules;
   Result->InferExportWildcard = Parent->InferExportWildcard;
