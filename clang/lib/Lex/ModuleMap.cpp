@@ -1619,8 +1619,36 @@ bool ModuleMap::parseModuleMapFile(FileEntryRef File, bool IsSystem,
 /// matched by file name rather than by file, so ignore case (the file system may
 /// be case-insensitive) and dots. Over-approximating only loads additional
 /// modules; the owner of a header is still determined by FileEntry.
+/// Whether llvm::sys::path::remove_dots() could change \p Path, i.e. whether it
+/// has `.` or `..` components, or empty components (repeated or trailing
+/// separators, or leading ones other than a single root separator). Most paths
+/// don't, and checking is much cheaper than removing.
+static bool mayNeedRemoveDots(StringRef Path) {
+  // A single leading separator is the root directory, which remove_dots()
+  // keeps as is.
+  if (Path.size() > 1 && llvm::sys::path::is_separator(Path[0]) &&
+      !llvm::sys::path::is_separator(Path[1]))
+    Path = Path.drop_front();
+  if (Path.empty())
+    return false;
+  if (llvm::sys::path::is_separator(Path.front()) ||
+      llvm::sys::path::is_separator(Path.back()))
+    return true;
+  size_t ComponentStart = 0;
+  for (size_t I = 0, E = Path.size(); I <= E; ++I) {
+    if (I != E && !llvm::sys::path::is_separator(Path[I]))
+      continue;
+    StringRef Component = Path.slice(ComponentStart, I);
+    if (Component.empty() || Component == "." || Component == "..")
+      return true;
+    ComponentStart = I + 1;
+  }
+  return false;
+}
+
 static void normalizeParsedHeaderIndexKey(SmallVectorImpl<char> &Path) {
-  llvm::sys::path::remove_dots(Path, /*remove_dot_dot=*/true);
+  if (mayNeedRemoveDots(StringRef(Path.data(), Path.size())))
+    llvm::sys::path::remove_dots(Path, /*remove_dot_dot=*/true);
   llvm::sys::path::native(Path);
   for (char &C : Path)
     C = llvm::toLower(C);

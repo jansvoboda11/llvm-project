@@ -1670,8 +1670,36 @@ void HeaderSearch::buildModuleMapIndex(DirectoryEntryRef Dir,
 /// case-insensitive). Over-approximating matches is harmless, as it only causes
 /// additional modules to be loaded, and the owning module is still determined
 /// by FileEntry in ModuleMap::findModuleForHeader().
+/// Whether llvm::sys::path::remove_dots() could change \p Path, i.e. whether it
+/// has `.` or `..` components, or empty components (repeated or trailing
+/// separators, or leading ones other than a single root separator). Most paths
+/// don't, and checking is much cheaper than removing.
+static bool mayNeedRemoveDots(StringRef Path) {
+  // A single leading separator is the root directory, which remove_dots()
+  // keeps as is.
+  if (Path.size() > 1 && llvm::sys::path::is_separator(Path[0]) &&
+      !llvm::sys::path::is_separator(Path[1]))
+    Path = Path.drop_front();
+  if (Path.empty())
+    return false;
+  if (llvm::sys::path::is_separator(Path.front()) ||
+      llvm::sys::path::is_separator(Path.back()))
+    return true;
+  size_t ComponentStart = 0;
+  for (size_t I = 0, E = Path.size(); I <= E; ++I) {
+    if (I != E && !llvm::sys::path::is_separator(Path[I]))
+      continue;
+    StringRef Component = Path.slice(ComponentStart, I);
+    if (Component.empty() || Component == "." || Component == "..")
+      return true;
+    ComponentStart = I + 1;
+  }
+  return false;
+}
+
 static void normalizeModuleMapIndexPath(SmallVectorImpl<char> &Path) {
-  llvm::sys::path::remove_dots(Path, /*remove_dot_dot=*/true);
+  if (mayNeedRemoveDots(StringRef(Path.data(), Path.size())))
+    llvm::sys::path::remove_dots(Path, /*remove_dot_dot=*/true);
   llvm::sys::path::native(Path);
   for (char &C : Path)
     C = llvm::toLower(C);
@@ -1680,8 +1708,11 @@ static void normalizeModuleMapIndexPath(SmallVectorImpl<char> &Path) {
 void HeaderSearch::addToModuleMapIndex(StringRef RelPath, StringRef ModuleName,
                                        StringRef PathPrefix,
                                        ModuleMapDirectoryState &MMState) {
-  SmallString<128> RelFromRootPath(PathPrefix);
-  llvm::sys::path::append(RelFromRootPath, RelPath);
+  SmallString<128> RelFromRootPath;
+  if (PathPrefix.empty())
+    RelFromRootPath = RelPath;
+  else
+    llvm::sys::path::append(RelFromRootPath, PathPrefix, RelPath);
   normalizeModuleMapIndexPath(RelFromRootPath);
   MMState.HeaderToModules[RelFromRootPath].push_back(ModuleName);
 }
@@ -1729,8 +1760,11 @@ void HeaderSearch::processModuleDeclForIndex(const modulemap::ModuleDecl &MD,
         }
       },
       [&](const modulemap::UmbrellaDirDecl &UDD) {
-        SmallString<128> FullPath(PathPrefix);
-        llvm::sys::path::append(FullPath, UDD.Path);
+        SmallString<128> FullPath;
+        if (PathPrefix.empty())
+          FullPath = UDD.Path;
+        else
+          llvm::sys::path::append(FullPath, PathPrefix, UDD.Path);
         normalizeModuleMapIndexPath(FullPath);
         MMState.UmbrellaDirModules.push_back(
             std::make_pair(std::string(FullPath), ModuleName));
