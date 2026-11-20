@@ -12,6 +12,7 @@
 #include "clang/Basic/AtomicLineLogger.h"
 #include "clang/DependencyScanning/DependencyScanningFilesystem.h"
 #include "clang/DependencyScanning/InProcessModuleCache.h"
+#include "clang/Lex/ModuleMapCache.h"
 #include "llvm/ADT/BitmaskEnum.h"
 
 namespace clang {
@@ -103,6 +104,9 @@ struct DependencyScanningServiceOptions {
   /// reported via \c DependencyScanningService::addInvalidatedPath instead of
   /// the filesystem.
   bool ValidateAgainstInvalidatedPaths = false;
+  /// Whether compiler instances share parsed module map files, instead of
+  /// each instance parsing every module map file it uses.
+  bool ShareParsedModuleMaps = true;
   /// The path to a log file, which logs timing of actions performed by
   /// the dependency scanner.
   std::string LogPath;
@@ -114,6 +118,8 @@ class DependencyScanningService {
 public:
   explicit DependencyScanningService(DependencyScanningServiceOptions Opts)
       : Opts(std::move(Opts)), Logger(this->Opts.LogPath) {
+    if (this->Opts.ShareParsedModuleMaps)
+      ModMapCache = std::make_shared<ModuleMapCache>();
     ModCacheEntries.ValidateAgainstInvalidatedPaths =
         this->Opts.ValidateAgainstInvalidatedPaths;
     if (this->Opts.FlushModuleCache)
@@ -135,6 +141,12 @@ public:
   }
 
   ModuleCacheEntries &getModuleCacheEntries() { return ModCacheEntries; }
+
+  /// The parsed module map files shared by all compiler instances of this
+  /// service, or null if they aren't shared.
+  const std::shared_ptr<ModuleMapCache> &getModuleMapCache() const {
+    return ModMapCache;
+  }
 
   /// Add a path that changed since the previous scan, so that cached scanning
   /// modules depending on it are rebuilt. Requires
@@ -162,6 +174,7 @@ private:
   ModuleCacheEntries ModCacheEntries;
   /// The logger of dependency scanning actions.
   AtomicLineLogger Logger;
+  std::shared_ptr<ModuleMapCache> ModMapCache;
 };
 
 } // end namespace dependencies

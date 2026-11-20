@@ -93,6 +93,7 @@ static ScanningOptimizations OptimizeArgs;
 static std::string ModuleFilesDir;
 static bool EagerLoadModules;
 static bool CacheNegativeStats;
+static bool ShareParsedModuleMaps = true;
 static std::vector<std::string> InvalidatedPaths;
 static unsigned NumThreads = 0;
 static std::string CompilationDB;
@@ -206,6 +207,19 @@ static void ParseArgs(int argc, char **argv) {
   EagerLoadModules = Args.hasArg(OPT_eager_load_pcm);
 
   CacheNegativeStats = Args.hasArg(OPT_cache_negative_stats);
+
+  if (const llvm::opt::Arg *A =
+          Args.getLastArg(OPT_share_parsed_module_maps_EQ)) {
+    StringRef Value = A->getValue();
+    if (Value != "true" && Value != "false") {
+      llvm::errs() << ToolName
+                   << ": for the --share-parsed-module-maps option: invalid "
+                      "value '"
+                   << Value << "', expected 'true' or 'false'\n";
+      std::exit(1);
+    }
+    ShareParsedModuleMaps = Value == "true";
+  }
 
   // Spell these like the reported directory-deps, which are matched textually.
   for (const llvm::opt::Arg *A : Args.filtered(OPT_invalidated_path_EQ)) {
@@ -1185,6 +1199,7 @@ int clang_scan_deps_main(int argc, char **argv, const llvm::ToolContext &) {
   Opts.AsyncScanModules = AsyncScanModules;
   Opts.FlushModuleCache = !NoFlushModuleCache;
   Opts.CacheNegativeStats = CacheNegativeStats;
+  Opts.ShareParsedModuleMaps = ShareParsedModuleMaps;
   Opts.ValidateAgainstInvalidatedPaths = true;
   Opts.LogPath = LogPath;
 

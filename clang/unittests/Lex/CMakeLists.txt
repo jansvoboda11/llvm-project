@@ -5,6 +5,7 @@ add_clang_unittest(LexTests
   LexerTest.cpp
   LexHLSLRootSignatureTest.cpp
   ModuleDeclStateTest.cpp
+  ModuleMapCacheTest.cpp
   ModuleMapFileTest.cpp
   ModuleMapTest.cpp
   NoTrivialPPDirectiveTracerTest.cpp

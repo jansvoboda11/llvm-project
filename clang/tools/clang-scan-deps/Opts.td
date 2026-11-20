@@ -23,6 +23,11 @@ defm module_files_dir : Eq<"module-files-dir",
 def optimize_args_EQ : CommaJoined<["-", "--"], "optimize-args=">, HelpText<"Which command-line arguments of modules to optimize">;
 def eager_load_pcm : F<"eager-load-pcm", "Load PCM files eagerly (instead of lazily on import)">;
 def cache_negative_stats : F<"cache-negative-stats", "Cache stat failures">;
+def share_parsed_module_maps_EQ
+    : Joined<["-", "--"], "share-parsed-module-maps=">,
+      HelpText<"Whether compiler instances share parsed module map files "
+               "(true or false, default: true)">,
+      Flags<[HelpHidden]>;
 
 defm invalidated_path
     : Eq<"invalidated-path",

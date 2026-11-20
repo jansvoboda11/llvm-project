@@ -58,6 +58,7 @@ class FileManager;
 class FrontendAction;
 class Module;
 class ModuleCache;
+class ModuleMapCache;
 class Preprocessor;
 class Sema;
 class SourceManager;
@@ -120,6 +121,9 @@ class CompilerInstance : public ModuleLoader {
 
   /// Functor for getting the dependency preprocessor directives of a file.
   std::unique_ptr<DependencyDirectivesGetter> GetDependencyDirectives;
+
+  /// Parsed module map files shared with other compiler instances, if any.
+  std::shared_ptr<ModuleMapCache> ModMapCache;
 
   /// The preprocessor.
   std::shared_ptr<Preprocessor> PP;
@@ -770,6 +774,17 @@ public:
   void setDependencyDirectivesGetter(
       std::unique_ptr<DependencyDirectivesGetter> Getter) {
     GetDependencyDirectives = std::move(Getter);
+  }
+
+  /// Share parsed module map files with other compiler instances through
+  /// \p Cache. Must be called before the preprocessor is created. Instances
+  /// cloned to compile modules use the same cache.
+  void setModuleMapCache(std::shared_ptr<ModuleMapCache> Cache) {
+    ModMapCache = std::move(Cache);
+  }
+
+  const std::shared_ptr<ModuleMapCache> &getModuleMapCache() const {
+    return ModMapCache;
   }
 
   /// Create the AST context.

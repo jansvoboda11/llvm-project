@@ -87,6 +87,11 @@ HeaderSearch::HeaderSearch(const HeaderSearchOptions &HSOpts,
     : HSOpts(HSOpts), Diags(Diags), FileMgr(SourceMgr.getFileManager()),
       FrameworkMap(64), ModMap(SourceMgr, Diags, LangOpts, Target, *this) {}
 
+void HeaderSearch::setModuleMapCache(std::shared_ptr<ModuleMapCache> Cache) {
+  ModMapCache = std::move(Cache);
+  ModMap.setModuleMapCache(ModMapCache.get());
+}
+
 void HeaderSearch::PrintStats() {
   llvm::errs() << "\n*** HeaderSearch Stats:\n"
                << FileInfo.size() << " files tracked.\n";

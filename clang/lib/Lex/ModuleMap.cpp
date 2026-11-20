@@ -24,6 +24,7 @@
 #include "clang/Lex/HeaderSearch.h"
 #include "clang/Lex/HeaderSearchOptions.h"
 #include "clang/Lex/LexDiagnostic.h"
+#include "clang/Lex/ModuleMapCache.h"
 #include "clang/Lex/ModuleMapFile.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -2658,6 +2659,11 @@ bool ModuleMap::loadParsedModuleDecl(const modulemap::ModuleMapFile &MMF,
 const modulemap::ParsedModuleMapContents &ModuleMap::getParsedContents(
     llvm::MemoryBufferRef Buffer, unsigned StartOffset,
     std::unique_ptr<modulemap::ParsedModuleMapContents> &OwnedContents) {
+  // The shared cache only holds parses of whole buffers. Parsing from an
+  // offset only happens for module maps embedded in another file
+  // (`#pragma clang module build` or a preprocessed module map).
+  if (SharedCache && StartOffset == 0)
+    return SharedCache->getOrParse(Buffer);
   OwnedContents = modulemap::parseModuleMapContents(Buffer, StartOffset,
                                                     /*CopyBuffer=*/false);
   return *OwnedContents;

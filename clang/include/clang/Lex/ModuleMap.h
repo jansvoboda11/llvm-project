@@ -42,6 +42,7 @@ class DirectoryEntry;
 class FileEntry;
 class FileManager;
 class HeaderSearch;
+class ModuleMapCache;
 class SourceManager;
 
 /// A mechanism to observe the actions of the module map loader as it
@@ -280,6 +281,9 @@ private:
   llvm::DenseMap<const FileEntry *, FileID> ModuleMapLocalFileID;
 
   std::vector<std::unique_ptr<modulemap::ModuleMapFile>> ParsedModuleMaps;
+
+  /// Parsed module map files shared with other compiler instances, if any.
+  ModuleMapCache *SharedCache = nullptr;
 
   /// The parsed contents of the module map files in \c ParsedModuleMaps that
   /// were parsed by this instance.
@@ -855,6 +859,11 @@ public:
       return nullptr;
     return It->second;
   }
+
+  /// Share parsed module map files with other compiler instances through
+  /// \p Cache, which must outlive this object. Must be called before any
+  /// module map file is parsed.
+  void setModuleMapCache(ModuleMapCache *Cache) { SharedCache = Cache; }
 
   /// Dump the contents of the module map, for debugging purposes.
   void dump();

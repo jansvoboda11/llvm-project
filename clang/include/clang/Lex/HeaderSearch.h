@@ -343,6 +343,9 @@ class HeaderSearch {
   /// The mapping between modules and headers.
   mutable ModuleMap ModMap;
 
+  /// Parsed module map files shared with other compiler instances, if any.
+  std::shared_ptr<ModuleMapCache> ModMapCache;
+
   struct ModuleMapDirectoryState {
     OptionalFileEntryRef ModuleMapFile;
     OptionalFileEntryRef PrivateModuleMapFile;
@@ -438,6 +441,10 @@ public:
   HeaderSearch(const HeaderSearchOptions &HSOpts, SourceManager &SourceMgr,
                DiagnosticsEngine &Diags, const LangOptions &LangOpts,
                const TargetInfo *Target);
+
+  /// Share parsed module map files with other compiler instances through
+  /// \p Cache. Must be called before any module map file is parsed.
+  void setModuleMapCache(std::shared_ptr<ModuleMapCache> Cache);
   HeaderSearch(const HeaderSearch &) = delete;
   HeaderSearch &operator=(const HeaderSearch &) = delete;
 

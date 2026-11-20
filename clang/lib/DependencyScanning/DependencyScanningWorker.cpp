@@ -380,6 +380,7 @@ static void initializeScanCompilerInstance(
     ScanInstance.getDiagnostics().setIgnoreAllWarnings(true);
   ScanInstance.createFileManager();
   ScanInstance.createSourceManager();
+  ScanInstance.setModuleMapCache(Service.getModuleMapCache());
 
   // Use DepFS for getting the dependency directives if requested to do so.
   if (Service.getOpts().Mode == ScanningMode::DependencyDirectivesScan)
@@ -715,6 +716,7 @@ public:
     HSOpts.LazyLoadModuleMaps = true;
     // Ignore verbose mode as it's already respected by the real scan.
     HSOpts.Verbose = false;
+    HS.setModuleMapCache(CI.getModuleMapCache());
     ApplyHeaderSearchOptions(HS, HSOpts, CI.getLangOpts(),
                              CI.getTarget().getTriple());
   }

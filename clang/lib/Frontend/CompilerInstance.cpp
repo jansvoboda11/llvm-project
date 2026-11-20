@@ -476,6 +476,8 @@ void CompilerInstance::createPreprocessor(TranslationUnitKind TUKind) {
   HeaderSearch *HeaderInfo =
       new HeaderSearch(getHeaderSearchOpts(), getSourceManager(),
                        getDiagnostics(), getLangOpts(), &getTarget());
+  if (ModMapCache)
+    HeaderInfo->setModuleMapCache(ModMapCache);
   PP = std::make_shared<Preprocessor>(Invocation->getPreprocessorOpts(),
                                       getDiagnostics(), getLangOpts(),
                                       getSourceManager(), *HeaderInfo, *this,
@@ -1287,6 +1289,10 @@ std::unique_ptr<CompilerInstance> CompilerInstance::cloneForModuleCompileImpl(
   if (GetDependencyDirectives)
     Instance.GetDependencyDirectives =
         GetDependencyDirectives->cloneFor(Instance.getFileManager());
+
+  // The module map cache is thread-safe, so it can be shared with the clone
+  // even if it's compiled on a different thread.
+  Instance.ModMapCache = ModMapCache;
 
   if (ThreadSafeConfig) {
     Instance.setModuleDepCollector(ThreadSafeConfig->getModuleDepCollector());
