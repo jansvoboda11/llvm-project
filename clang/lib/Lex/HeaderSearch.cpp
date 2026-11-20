@@ -1860,17 +1860,13 @@ bool HeaderSearch::hasModuleMap(StringRef FileName,
         findMatchingModulesInIndex(RelativePathNative, MMState);
 
     // Load all matching modules.
-    bool LoadedAny = false;
-    for (StringRef ModName : ModulesToLoad) {
-      if (ModMap.findOrLoadModule(ModName)) {
-        LoadedAny = true;
-      }
-    }
+    for (StringRef ModName : ModulesToLoad)
+      ModMap.findOrLoadModule(ModName);
 
-    if (LoadedAny)
-      return true;
-
-    // If we hit the top of our search, we're done.
+    // Like eager loading, stop at the first directory that has a module map,
+    // even if it doesn't cover this header. Module maps further up are only
+    // considered if they were loaded for a different reason.
+    return true;
   } while (CurDir != Root);
   return false;
 }
