@@ -289,6 +289,10 @@ private:
                               1>>
       ParsedModules;
 
+  /// Names of top-level modules whose parsed declarations are currently being
+  /// loaded by findOrLoadModule().
+  llvm::StringSet<> ParsedModulesBeingLoaded;
+
   /// Resolve the given export declaration into an actual export
   /// declaration.
   ///

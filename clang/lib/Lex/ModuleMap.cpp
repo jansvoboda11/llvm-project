@@ -1891,6 +1891,14 @@ void ModuleMapLoader::handleModuleDecl(const modulemap::ModuleDecl &MD) {
 
   CurrModuleDeclLoc = MD.Location;
 
+  // With lazy module map loading, the top-level module may have been declared
+  // in a module map file that was parsed, but not loaded, before this one.
+  // Eager loading would have loaded that declaration first, so do the same in
+  // order to pick the same definition and to find the parent of submodules
+  // declared as `module A.B`.
+  if (!ActiveModule && !Map.findModule(MD.Id.front().first))
+    Map.findOrLoadModule(MD.Id.front().first);
+
   Module *PreviousActiveModule = ActiveModule;
   if (MD.Id.size() > 1) {
     // This module map defines a submodule. Go find the module of which it
@@ -2494,13 +2502,20 @@ Module *ModuleMap::findOrLoadModule(StringRef Name) {
   if (ParsedMod == ParsedModules.end())
     return nullptr;
 
+  // Loading the first declaration may call back into this function (see
+  // ModuleMapLoader::handleModuleDecl()).
+  if (!ParsedModulesBeingLoaded.insert(Name).second)
+    return nullptr;
+
   Diags.Report(diag::remark_mmap_load_module) << Name;
 
+  bool HadError = false;
   for (const auto &ModuleDecl : ParsedMod->second)
-    if (loadParsedModuleDecl(*ModuleDecl.first, *ModuleDecl.second))
-      return nullptr;
+    if ((HadError = loadParsedModuleDecl(*ModuleDecl.first, *ModuleDecl.second)))
+      break;
 
-  return findModule(Name);
+  ParsedModulesBeingLoaded.erase(Name);
+  return HadError ? nullptr : findModule(Name);
 }
 
 bool ModuleMap::loadParsedModuleDecl(const modulemap::ModuleMapFile &MMF,
