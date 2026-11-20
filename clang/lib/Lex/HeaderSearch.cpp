@@ -2013,30 +2013,19 @@ bool HeaderSearch::findUsableModuleForHeader(
     FileEntryRef File, const DirectoryEntry *Root, Module *RequestingModule,
     ModuleMap::KnownHeader *SuggestedModule, bool IsSystemHeaderDir) {
   if (needModuleLookup(RequestingModule, SuggestedModule)) {
-    if (!HSOpts.LazyLoadModuleMaps) {
-      // NOTE: This is required for `shadowed-submodule.m` to pass as it relies
-      //       on A1/module.modulemap being loaded even though we already know
-      //       which module the header belongs to. We will remove this behavior
-      //       as part of lazy module map loading.
-      hasModuleMap(File.getNameAsRequested(), Root, IsSystemHeaderDir);
-      ModuleMap::KnownHeader Module =
-          findModuleForHeader(File, /*AllowTextual=*/true);
-      diagnoseUncoveredSymlink(File, Module, Root);
-      return suggestModule(*this, Module, File, RequestingModule,
-                           SuggestedModule);
-    }
-
-    // First check if we already know about this header
+    // Always look for module maps covering this header, even if we already
+    // know a module that owns it (e.g. from a PCM or from a module map loaded
+    // for a different header): the nearest module map may provide a better
+    // owner (see isBetterKnownHeader() in ModuleMap.cpp), and explicitly listed
+    // headers take precedence over umbrella directories. With lazy loading
+    // this only loads the modules that actually cover this header.
+    //
+    // NOTE: This is also required for `shadowed-submodule.m` to pass as it
+    //       relies on A1/module.modulemap being loaded even though we already
+    //       know which module the header belongs to.
+    hasModuleMap(File.getNameAsRequested(), Root, IsSystemHeaderDir);
     ModuleMap::KnownHeader Module =
         findModuleForHeader(File, /*AllowTextual=*/true);
-
-    // If we don't have a module yet, try to find/load module maps
-    if (!Module) {
-      hasModuleMap(File.getNameAsRequested(), Root, IsSystemHeaderDir);
-      // Try again after loading module maps, this time bypassing loading module
-      // map data from PCMs.
-      Module = ModMap.findModuleForHeader(File, /*AllowTextual=*/true);
-    }
     diagnoseUncoveredSymlink(File, Module, Root);
     return suggestModule(*this, Module, File, RequestingModule,
                          SuggestedModule);

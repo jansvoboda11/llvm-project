@@ -41,6 +41,13 @@
 // RUN:   -fmodules-cache-path=%t/cache8 %t/tu-parent-umbrella.c -fsyntax-only \
 // RUN:   -Wduplicate-header-ownership -verify
 
+// Same with lazy module map loading: h.h is already known to be covered by
+// Umb's umbrella (from its PCM), but parent-umbrella/module.modulemap must still
+// be consulted.
+// RUN: %clang_cc1 -fmodules -fimplicit-module-maps -I%t/parent-umbrella \
+// RUN:   -fmodules-cache-path=%t/cache9 %t/tu-parent-umbrella.c -fsyntax-only \
+// RUN:   -Wduplicate-header-ownership -verify -fmodules-lazy-load-module-maps
+
 //--- headers/a.h
 
 //--- headers/b.h
