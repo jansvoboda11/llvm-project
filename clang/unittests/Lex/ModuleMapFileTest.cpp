@@ -12,6 +12,7 @@
 #include "clang/Basic/DiagnosticOptions.h"
 #include "clang/Basic/FileManager.h"
 #include "clang/Basic/SourceManager.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include "gtest/gtest.h"
@@ -94,6 +95,39 @@ TEST(ModuleMapFileTest, StartAndEndOffset) {
   EXPECT_EQ(C->Decls.size(), 1u);
   // Parsing stops at the pragma.
   EXPECT_EQ(C->EndOffset, Text.find("#pragma"));
+}
+
+TEST(ModuleMapFileTest, HeaderIndexData) {
+  StringRef Text = "module A {\n"
+                   "  header \"Sub/./A.h\"\n"
+                   "  umbrella header \"inc/A_umbrella.h\"\n"
+                   "  module * { export * }\n"
+                   "  explicit module S { private header \"s.h\" }\n"
+                   "}\n"
+                   "extern module X \"x.modulemap\"\n"
+                   "framework module F { umbrella \"Dir\" }\n";
+  auto C = parse(Text);
+  ASSERT_FALSE(C->Failed);
+  EXPECT_FALSE(C->HeaderIndex);
+  computeHeaderIndexData(*C);
+  ASSERT_TRUE(C->HeaderIndex);
+
+  const auto &Names = C->HeaderIndex->HeaderNames;
+  ASSERT_EQ(Names.size(), 2u);
+  EXPECT_EQ(Names[0].Key, "a.h");
+  EXPECT_EQ(Names[0].KeyHash, llvm::StringMapImpl::hash("a.h"));
+  EXPECT_EQ(Names[0].TopLevelModule, "A");
+  EXPECT_EQ(Names[1].Key, "s.h");
+  EXPECT_EQ(Names[1].TopLevelModule, "A");
+
+  const auto &Umbrellas = C->HeaderIndex->UmbrellaPaths;
+  ASSERT_EQ(Umbrellas.size(), 2u);
+  EXPECT_EQ(Umbrellas[0].Path, "inc");
+  EXPECT_FALSE(Umbrellas[0].Framework);
+  EXPECT_EQ(Umbrellas[0].TopLevelModule, "A");
+  EXPECT_EQ(Umbrellas[1].Path, "Dir");
+  EXPECT_TRUE(Umbrellas[1].Framework);
+  EXPECT_EQ(Umbrellas[1].TopLevelModule, "F");
 }
 
 TEST(ModuleMapFileTest, RecordedDiagnostics) {

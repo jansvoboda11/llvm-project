@@ -319,9 +319,8 @@ private:
   /// the top-level modules that declare them.
   llvm::StringMap<SmallVector<StringRef, 1>> ParsedUmbrellaDirIndex;
 
-  /// Add the headers declared by \p MD to the indices above.
-  void indexParsedModuleDecl(const modulemap::ModuleDecl &MD,
-                             StringRef TopLevelName, StringRef HeaderDir);
+  /// Add the headers declared by \p MMF to the indices above.
+  void indexParsedModuleMap(const modulemap::ModuleMapFile &MMF);
 
   /// Resolve the given export declaration into an actual export
   /// declaration.

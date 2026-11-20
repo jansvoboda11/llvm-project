@@ -182,6 +182,43 @@ struct RecordedDiagnostic {
   SmallVector<Arg, 2> Args;
 };
 
+/// The headers, umbrella headers and umbrella directories declared by a parsed
+/// module map file, as needed for the indices used by lazy module map loading
+/// to find the modules that may own a header. Only depends on the parsed
+/// contents, so it's computed once for shared contents.
+struct ParsedHeaderIndexData {
+  struct HeaderName {
+    /// The file name of a header, normalized by \c normalizeHeaderIndexKey().
+    std::string Key;
+    /// The StringMap hash of \c Key.
+    uint32_t KeyHash;
+    /// The name of the top-level module that declares the header.
+    StringRef TopLevelModule;
+  };
+  struct UmbrellaPath {
+    /// The umbrella directory, or the directory of the umbrella header, as
+    /// written (relative to the module map's home directory, or its `Headers`
+    /// subdirectory for frameworks).
+    StringRef Path;
+    /// Whether the top-level module is a framework module.
+    bool Framework;
+    /// The name of the top-level module that declares it.
+    StringRef TopLevelModule;
+  };
+
+  /// In declaration order.
+  std::vector<HeaderName> HeaderNames;
+  /// In declaration order.
+  std::vector<UmbrellaPath> UmbrellaPaths;
+};
+
+/// Normalize a path used as a key in the indices of parsed headers. Headers
+/// are matched by file name rather than by file, so ignore case (the file
+/// system may be case-insensitive) and dots. Over-approximating only loads
+/// additional modules; the owner of a header is still determined by
+/// FileEntry.
+void normalizeHeaderIndexKey(SmallVectorImpl<char> &Path);
+
 /// The result of parsing a module map buffer.
 ///
 /// It depends only on the contents of the buffer (and the offset at which
@@ -210,7 +247,13 @@ struct ParsedModuleMapContents {
 
   /// Diagnostics reported while parsing, in order.
   std::vector<RecordedDiagnostic> Diagnostics;
+
+  /// Set by \c computeHeaderIndexData().
+  std::optional<ParsedHeaderIndexData> HeaderIndex;
 };
+
+/// Compute \c Contents.HeaderIndex, if it isn't already.
+void computeHeaderIndexData(ParsedModuleMapContents &Contents);
 
 /// Parse \p Buffer starting at \p StartOffset into an in memory representation
 /// that is independent of any compiler instance.

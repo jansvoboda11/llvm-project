@@ -84,6 +84,10 @@ ModuleMapCache::getOrParse(llvm::MemoryBufferRef Buffer) {
   std::unique_ptr<modulemap::ParsedModuleMapContents> Parsed =
       modulemap::parseModuleMapContents(Buffer, /*StartOffset=*/0,
                                         /*CopyBuffer=*/true);
+  // Entries are immutable once they're shared, so compute everything that
+  // instances may need from them now.
+  if (!Parsed->Failed)
+    modulemap::computeHeaderIndexData(*Parsed);
 
   std::lock_guard<std::mutex> Guard(S.Lock);
   if (const auto *Entry = S.find(Key, Contents)) {

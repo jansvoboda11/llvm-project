@@ -179,7 +179,57 @@ struct Instance {
         *File, /*IsSystem=*/false, /*ImplicitlyDiscovered=*/false,
         File->getDir());
   }
+
+  bool parse() {
+    auto File = FileMgr.getOptionalFileRef("/m/module.modulemap");
+    return HS.getModuleMap().parseModuleMapFile(
+        *File, /*IsSystem=*/false, /*ImplicitlyDiscovered=*/false,
+        File->getDir());
+  }
+
+  /// The names of the loaded top-level modules, in load order.
+  std::vector<std::string> loadModulesForHeader(StringRef Path) {
+    FS->addFile(Path, 0, llvm::MemoryBuffer::getMemBufferCopy(""));
+    HS.getModuleMap().loadParsedModulesForHeader(
+        *FileMgr.getOptionalFileRef(Path));
+    std::vector<std::string> Names;
+    for (StringRef Name : {"A", "B", "C", "D", "E"})
+      if (HS.getModuleMap().findModule(Name))
+        Names.push_back(Name.str());
+    return Names;
+  }
 };
+
+// The modules that lazy module map loading loads for a header are the same
+// whether the parsed module map file comes from the shared cache or not.
+TEST(ModuleMapCacheTest, LazyLoadingIndexMatchesUnshared) {
+  StringRef Text = "module A { header \"x/A.h\" }\n"
+                   "module B { module Sub { header \"./a.h\" } }\n"
+                   "module C { umbrella \"u\" }\n"
+                   "framework module D { umbrella header \"D.h\" }\n"
+                   "module E { header \"other.h\" }\n";
+  auto Cache = std::make_shared<ModuleMapCache>();
+  for (StringRef Header : {"/m/a.h", "/m/u/v/w.h", "/m/D.framework/Headers/x.h",
+                           "/m/none.h"}) {
+    std::vector<std::vector<std::string>> Results;
+    for (bool Shared : {false, true, true}) {
+      Instance I(Shared ? Cache : nullptr, Text, /*Padding=*/0);
+      ASSERT_FALSE(I.parse());
+      Results.push_back(I.loadModulesForHeader(Header));
+    }
+    EXPECT_EQ(Results[0], Results[1]) << Header;
+    EXPECT_EQ(Results[0], Results[2]) << Header;
+  }
+
+  Instance I(Cache, Text, /*Padding=*/0);
+  ASSERT_FALSE(I.parse());
+  EXPECT_EQ(I.loadModulesForHeader("/m/a.h"),
+            (std::vector<std::string>{"A", "B"}));
+  Instance J(Cache, Text, /*Padding=*/0);
+  ASSERT_FALSE(J.parse());
+  EXPECT_EQ(J.loadModulesForHeader("/m/u/v/w.h"),
+            (std::vector<std::string>{"C"}));
+}
 
 TEST(ModuleMapCacheTest, EachInstanceReportsDiagnosticsAtItsLocations) {
   auto Cache = std::make_shared<ModuleMapCache>();

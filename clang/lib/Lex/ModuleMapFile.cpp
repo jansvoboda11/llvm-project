@@ -21,6 +21,8 @@
 #include "clang/Lex/ModuleMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/Support/Path.h"
 #include <optional>
 
 using namespace clang;
@@ -1292,6 +1294,75 @@ void ModuleMapFile::dump(llvm::raw_ostream &out) const {
                           }),
         Decl);
   }
+}
+
+/// Whether llvm::sys::path::remove_dots() could change \p Path, i.e. whether it
+/// has `.` or `..` components, or empty components (repeated or trailing
+/// separators, or leading ones other than a single root separator). Most paths
+/// don't, and checking is much cheaper than removing.
+static bool mayNeedRemoveDots(StringRef Path) {
+  // A single leading separator is the root directory, which remove_dots()
+  // keeps as is.
+  if (Path.size() > 1 && llvm::sys::path::is_separator(Path[0]) &&
+      !llvm::sys::path::is_separator(Path[1]))
+    Path = Path.drop_front();
+  if (Path.empty())
+    return false;
+  if (llvm::sys::path::is_separator(Path.front()) ||
+      llvm::sys::path::is_separator(Path.back()))
+    return true;
+  size_t ComponentStart = 0;
+  for (size_t I = 0, E = Path.size(); I <= E; ++I) {
+    if (I != E && !llvm::sys::path::is_separator(Path[I]))
+      continue;
+    StringRef Component = Path.slice(ComponentStart, I);
+    if (Component.empty() || Component == "." || Component == "..")
+      return true;
+    ComponentStart = I + 1;
+  }
+  return false;
+}
+
+void modulemap::normalizeHeaderIndexKey(SmallVectorImpl<char> &Path) {
+  if (mayNeedRemoveDots(StringRef(Path.data(), Path.size())))
+    llvm::sys::path::remove_dots(Path, /*remove_dot_dot=*/true);
+  llvm::sys::path::native(Path);
+  for (char &C : Path)
+    C = llvm::toLower(C);
+}
+
+static void collectHeaderIndexData(const ModuleDecl &MD,
+                                   StringRef TopLevelModule, bool Framework,
+                                   ParsedHeaderIndexData &Data) {
+  for (const auto &D : MD.Decls) {
+    if (const auto *HD = std::get_if<HeaderDecl>(&D)) {
+      if (HD->Umbrella) {
+        Data.UmbrellaPaths.push_back(
+            {llvm::sys::path::parent_path(HD->Path), Framework,
+             TopLevelModule});
+        continue;
+      }
+      SmallString<64> Key(llvm::sys::path::filename(HD->Path));
+      normalizeHeaderIndexKey(Key);
+      uint32_t Hash = llvm::StringMapImpl::hash(Key);
+      Data.HeaderNames.push_back({std::string(Key), Hash, TopLevelModule});
+    } else if (const auto *UDD = std::get_if<UmbrellaDirDecl>(&D)) {
+      Data.UmbrellaPaths.push_back({UDD->Path, Framework, TopLevelModule});
+    } else if (const auto *SubMD = std::get_if<ModuleDecl>(&D)) {
+      // Inferred submodules (module *) don't declare headers.
+      if (SubMD->Id.front().first != "*")
+        collectHeaderIndexData(*SubMD, TopLevelModule, Framework, Data);
+    }
+  }
+}
+
+void modulemap::computeHeaderIndexData(ParsedModuleMapContents &Contents) {
+  if (Contents.HeaderIndex)
+    return;
+  ParsedHeaderIndexData &Data = Contents.HeaderIndex.emplace();
+  for (const auto &D : Contents.Decls)
+    if (const auto *MD = std::get_if<ModuleDecl>(&D))
+      collectHeaderIndexData(*MD, MD->Id.front().first, MD->Framework, Data);
 }
 
 clang::ModuleId
