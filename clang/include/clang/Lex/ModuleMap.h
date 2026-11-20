@@ -833,6 +833,11 @@ public:
 
   /// Get the ModuleMapFile for a FileEntry previously parsed with
   /// parseModuleMapFile.
+  /// Get the number of module map files parsed so far. It only grows.
+  unsigned getNumParsedModuleMapFiles() const {
+    return ParsedModuleMaps.size();
+  }
+
   const modulemap::ModuleMapFile *getParsedModuleMap(FileEntryRef File) const {
     auto It = ParsedModuleMap.find(File);
     if (It == ParsedModuleMap.end())

@@ -2056,14 +2056,28 @@ bool HeaderSearch::findUsableModuleForHeader(
     // NOTE: This is also required for `shadowed-submodule.m` to pass as it
     //       relies on A1/module.modulemap being loaded even though we already
     //       know which module the header belongs to.
-    hasModuleMap(File.getNameAsRequested(), Root, IsSystemHeaderDir);
-    // With eager loading, every module declared in a module map file that was
-    // found so far is loaded, so the header may belong to any of them, even
-    // if their module map file isn't in the header's directory hierarchy (e.g.
-    // `header "../include/a.h"`, or a header found relative to the includer
-    // below the search directory).
-    if (HSOpts.LazyLoadModuleMaps)
-      ModMap.loadParsedModulesForHeader(File);
+    if (!HSOpts.LazyLoadModuleMaps) {
+      hasModuleMap(File.getNameAsRequested(), Root, IsSystemHeaderDir);
+    } else {
+      // Headers are typically included many times. Looking for the modules
+      // that may own this header again only finds modules that are already
+      // loaded, unless more module map files have been parsed since.
+      auto Key = std::make_tuple(&File.getMapEntry(), Root,
+                                 unsigned(IsSystemHeaderDir));
+      auto It = LazyLoadedHeaderOwners.find(Key);
+      if (It == LazyLoadedHeaderOwners.end() ||
+          It->second != ModMap.getNumParsedModuleMapFiles()) {
+        hasModuleMap(File.getNameAsRequested(), Root, IsSystemHeaderDir);
+        // With eager loading, every module declared in a module map file that
+        // was found so far is loaded, so the header may belong to any of them,
+        // even if their module map file isn't in the header's directory
+        // hierarchy (e.g. `header "../include/a.h"`, or a header found
+        // relative to the includer below the search directory).
+        ModMap.loadParsedModulesForHeader(File);
+        // Module map files parsed by the lookup above have been considered.
+        LazyLoadedHeaderOwners[Key] = ModMap.getNumParsedModuleMapFiles();
+      }
+    }
     ModuleMap::KnownHeader Module =
         findModuleForHeader(File, /*AllowTextual=*/true);
     diagnoseUncoveredSymlink(File, Module, Root);

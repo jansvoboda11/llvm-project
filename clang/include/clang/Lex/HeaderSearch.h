@@ -365,6 +365,17 @@ class HeaderSearch {
   llvm::DenseMap<const DirectoryEntry *, ModuleMapDirectoryState>
       DirectoryModuleMap;
 
+  /// With lazy module map loading, the headers (by the name they were found
+  /// with, the search directory and whether it's a system one) for which the
+  /// modules that may own them have been loaded, mapped to the number of
+  /// module map files parsed at that point. Looking for those modules again
+  /// can only find modules that are already loaded, unless more module map
+  /// files have been parsed since.
+  llvm::DenseMap<std::tuple<const FileEntryRef::MapEntry *,
+                            const DirectoryEntry *, unsigned>,
+                 unsigned>
+      LazyLoadedHeaderOwners;
+
   /// Set of module map files we've already loaded, and a flag indicating
   /// whether they were valid or not.
   llvm::DenseMap<const FileEntry *, bool> LoadedModuleMaps;
