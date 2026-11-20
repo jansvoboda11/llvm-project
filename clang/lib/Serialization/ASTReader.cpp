@@ -9237,6 +9237,8 @@ void ASTReader::PrintStats() {
       MacrosLoaded.size() - llvm::count(MacrosLoaded, (MacroInfo *)nullptr);
   unsigned NumSelectorsLoaded =
       SelectorsLoaded.size() - llvm::count(SelectorsLoaded, Selector());
+  unsigned NumSubmodulesLoaded =
+      SubmodulesLoaded.size() - llvm::count(SubmodulesLoaded, nullptr);
 
   if (unsigned TotalNumSLocEntries = getTotalNumSLocs())
     std::fprintf(stderr, "  %u/%u source location entries read (%f%%)\n",
@@ -9262,6 +9264,10 @@ void ASTReader::PrintStats() {
     std::fprintf(stderr, "  %u/%u selectors read (%f%%)\n",
                  NumSelectorsLoaded, (unsigned)SelectorsLoaded.size(),
                  ((float)NumSelectorsLoaded/SelectorsLoaded.size() * 100));
+  if (!SubmodulesLoaded.empty())
+    std::fprintf(stderr, "  %u/%u submodules read (%f%%)\n",
+                 NumSubmodulesLoaded, (unsigned)SubmodulesLoaded.size(),
+                 ((float)NumSubmodulesLoaded / SubmodulesLoaded.size() * 100));
   if (TotalNumStatements)
     std::fprintf(stderr, "  %u/%u statements read (%f%%)\n",
                  NumStatementsRead, TotalNumStatements,
