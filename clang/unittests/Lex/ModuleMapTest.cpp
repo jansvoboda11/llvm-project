@@ -8,6 +8,7 @@
 //
 
 #include "clang/Lex/ModuleMap.h"
+#include "clang/Basic/DiagnosticLex.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Basic/TargetOptions.h"
@@ -125,6 +126,55 @@ extern module C "../root/C.cppmap"
   ASSERT_TRUE(Seen.contains("A.cppmap"));
   ASSERT_TRUE(Seen.contains("B.cppmap"));
   ASSERT_TRUE(Seen.contains("C.cppmap"));
+}
+
+/// Collects the diagnostics it's given.
+class CollectingDiagConsumer : public DiagnosticConsumer {
+public:
+  std::vector<StoredDiagnostic> Diags;
+
+  void HandleDiagnostic(DiagnosticsEngine::Level Level,
+                        const Diagnostic &Info) override {
+    DiagnosticConsumer::HandleDiagnostic(Level, Info);
+    Diags.emplace_back(Level, Info);
+  }
+};
+
+// A module map file that was only parsed and is then loaded reports the
+// diagnostics from parsing it again, at the same locations, as if it was
+// parsed again.
+TEST_F(ModuleMapTest, LoadAfterParseReportsParseDiagnostics) {
+  addFile("/root/module.modulemap", "module A [unknown_attr] {}\n");
+  auto *Consumer = new CollectingDiagConsumer;
+  Diagnostics.setClient(Consumer, /*ShouldOwnClient=*/true);
+  Diagnostics.setSourceManager(&SrcMgr);
+
+  auto File = FileMgr.getOptionalFileRef("/root/module.modulemap");
+  ASSERT_TRUE(File);
+  ASSERT_FALSE(Map.parseModuleMapFile(*File, /*IsSystem=*/false,
+                                      /*ImplicitlyDiscovered=*/true,
+                                      File->getDir()));
+  ASSERT_EQ(Consumer->Diags.size(), 1u);
+  EXPECT_FALSE(Map.findModule("A"));
+  const modulemap::ModuleMapFile *Parsed = Map.getParsedModuleMap(*File);
+  ASSERT_TRUE(Parsed);
+
+  ASSERT_FALSE(Map.parseAndLoadModuleMapFile(*File, /*IsSystem=*/false,
+                                             /*ImplicitlyDiscovered=*/true,
+                                             File->getDir()));
+  EXPECT_TRUE(Map.findModule("A"));
+  // The earlier parse is still the recorded one.
+  EXPECT_EQ(Map.getParsedModuleMap(*File), Parsed);
+
+  ASSERT_EQ(Consumer->Diags.size(), 2u);
+  for (const StoredDiagnostic &D : Consumer->Diags) {
+    EXPECT_EQ(D.getID(), unsigned(diag::warn_mmap_unknown_attribute));
+    EXPECT_EQ(D.getMessage(), "unknown attribute 'unknown_attr'");
+  }
+  EXPECT_EQ(Consumer->Diags[0].getLocation(), Consumer->Diags[1].getLocation());
+  PresumedLoc PL = SrcMgr.getPresumedLoc(Consumer->Diags[1].getLocation());
+  EXPECT_EQ(PL.getLine(), 1u);
+  EXPECT_EQ(PL.getColumn(), 11u);
 }
 
 } // namespace

@@ -52,6 +52,9 @@ using namespace clang;
 ALWAYS_ENABLED_STATISTIC(
     NumModuleMapReparses,
     "Number of module map files parsed again in order to load them");
+ALWAYS_ENABLED_STATISTIC(
+    NumModuleMapLocalReuses,
+    "Number of module map files loaded by reusing an earlier parse");
 
 static constexpr llvm::StringRef kPrivateModuleSuffix = "_Private";
 
@@ -2693,21 +2696,33 @@ bool ModuleMap::parseAndLoadModuleMapFile(FileEntryRef File, bool IsSystem,
   assert((!Offset || *Offset <= Buffer->getBufferSize()) &&
          "invalid buffer offset");
 
-  if (ParsedModuleMap.lookup(File))
-    ++NumModuleMapReparses;
+  // With lazy module map loading, the file may have been parsed (but not
+  // loaded) before. Parsing only depends on the contents of the buffer, so
+  // reuse that result if it was parsed from the same FileID and offset. Its
+  // diagnostics are reported again below, as parsing it again would.
+  unsigned StartOffset = Offset ? *Offset : 0;
   std::unique_ptr<modulemap::ParsedModuleMapContents> OwnedContents;
-  const modulemap::ParsedModuleMapContents &Contents =
-      getParsedContents(*Buffer, Offset ? *Offset : 0, OwnedContents);
+  const modulemap::ParsedModuleMapContents *Contents = nullptr;
+  if (const modulemap::ModuleMapFile *Parsed = ParsedModuleMap.lookup(File)) {
+    if (Parsed->ID == ID && Parsed->Contents->StartOffset == StartOffset) {
+      ++NumModuleMapLocalReuses;
+      Contents = Parsed->Contents;
+    } else {
+      ++NumModuleMapReparses;
+    }
+  }
+  if (!Contents)
+    Contents = &getParsedContents(*Buffer, StartOffset, OwnedContents);
   if (Offset)
-    *Offset = Contents.EndOffset;
+    *Offset = Contents->EndOffset;
   auto MMF = std::make_unique<modulemap::ModuleMapFile>(
-      Contents, ID, SourceMgr.getLocForStartOfFile(ID), Dir, IsSystem,
+      *Contents, ID, SourceMgr.getLocForStartOfFile(ID), Dir, IsSystem,
       ImplicitlyDiscovered);
   MMF->reportDiagnostics(Diags);
 
   bool Result = false;
   SourceLocation Start;
-  if (!Contents.Failed) {
+  if (!Contents->Failed) {
     Start = MMF->getStart();
     Diags.Report(diag::remark_mmap_load) << File.getName();
     ModuleMapLoader Loader(SourceMgr, Diags, *this, *MMF);
