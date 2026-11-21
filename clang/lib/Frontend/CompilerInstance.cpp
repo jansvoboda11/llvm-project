@@ -1281,8 +1281,14 @@ std::unique_ptr<CompilerInstance> CompilerInstance::cloneForModuleCompileImpl(
         ModuleName, FullSourceLoc(ImportLoc, getSourceManager()));
   }
 
-  // Make a copy for the new instance.
-  Instance.FailedModules = FailedModules;
+  // Instances compiling modules on other threads may outlive this one, and
+  // only see its failures when asked to.
+  if (!ThreadSafeConfig)
+    Instance.FailedModules = FailedModules;
+  else if (auto Shared = ThreadSafeConfig->getFailedModules())
+    Instance.FailedModules = std::move(Shared);
+  else
+    Instance.FailedModules = FailedModules->copy();
 
   // An inferred framework is built from module map text printed by this
   // instance rather than by repeating the inference, so directories the
@@ -1419,9 +1425,6 @@ CompilerInstance::compileModule(SourceLocation ImportLoc, StringRef ModuleName,
   // Propagate the statistics to the parent FileManager.
   if (!getFrontendOpts().ModulesShareFileManager)
     getFileManager().AddStats(Instance.getFileManager());
-
-  // Propagate the failed modules to the parent instance.
-  FailedModules = std::move(Instance.FailedModules);
 
   // We've rebuilt a module. If we're allowed to generate or update the global
   // module index, record that fact in the importing compiler instance.
@@ -1680,6 +1683,12 @@ compileModuleBehindLockOrRead(CompilerInstance &ImportingInstance,
       return CompileOrReadResult::Compiled;
     }
     if (Owned) {
+      // The previous owner of the lock may have just failed to build it.
+      if (ImportingInstance.getFailedModules().contains(ModuleFileName)) {
+        Diags.Report(ModuleNameLoc, diag::err_module_not_built)
+            << Module->Name << SourceRange(ImportLoc, ModuleNameLoc);
+        return CompileOrReadResult::FailedToCompile;
+      }
       // We're responsible for building the module ourselves.
       if (!compileModuleImpl(ImportingInstance, ImportLoc, ModuleNameLoc,
                              Module, ModuleFileName))
@@ -2124,7 +2133,7 @@ ModuleLoadResult CompilerInstance::findOrCompileModuleAndReadAST(
   }
 
   // Check whether we have already attempted to build this module (but failed).
-  if (FailedModules.contains(ModuleName)) {
+  if (FailedModules->contains(ModuleFilename)) {
     getDiagnostics().Report(ModuleNameLoc, diag::err_module_not_built)
         << ModuleName << SourceRange(ImportLoc, ModuleNameLoc);
     return nullptr;
@@ -2138,7 +2147,7 @@ ModuleLoadResult CompilerInstance::findOrCompileModuleAndReadAST(
                                ModuleFilename)) {
     assert(getDiagnostics().hasErrorOccurred() &&
            "undiagnosed error in compileModuleAndReadAST");
-    FailedModules.insert(ModuleName);
+    FailedModules->insert(ModuleFilename);
     return nullptr;
   }
 
