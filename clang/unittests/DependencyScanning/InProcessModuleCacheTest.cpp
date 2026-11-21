@@ -230,3 +230,46 @@ TEST(InProcessModuleCache, WriteAfterReadChangesVersion) {
   EXPECT_EQ(ReadSize, Size);
   EXPECT_EQ(ReadModTime, ModTime);
 }
+
+TEST(InProcessModuleCache, ReadFailureIsSticky) {
+  ModuleCacheEntries Entries;
+  AtomicLineLogger Logger;
+  std::shared_ptr<ModuleCache> First =
+      makeInProcessModuleCache(Entries, Logger);
+  std::shared_ptr<ModuleCache> Second =
+      makeInProcessModuleCache(Entries, Logger);
+
+  llvm::SmallString<256> Path;
+  ASSERT_FALSE(
+      llvm::sys::fs::getPotentiallyUniqueTempFileName("M", "pcm", Path));
+  llvm::scope_exit RemoveFile([&] { llvm::sys::fs::remove(Path); });
+
+  off_t Size;
+  time_t ModTime;
+  EXPECT_THAT_ERROR(First->read(Path, Size, ModTime).takeError(),
+                    llvm::Failed());
+
+  // Another process writes the PCM after it was found missing.
+  {
+    std::error_code EC;
+    llvm::raw_fd_ostream OS(Path, EC);
+    ASSERT_FALSE(EC);
+    OS << "external\n";
+  }
+
+  // Everyone in this process keeps seeing it missing, so that they agree on
+  // which PCMs importing it are out of date.
+  EXPECT_THAT_ERROR(Second->read(Path, Size, ModTime).takeError(),
+                    llvm::Failed());
+
+  // Until it gets built in this process.
+  ASSERT_EQ(Second
+                ->write(Path, llvm::MemoryBuffer::getMemBufferCopy("built\n"),
+                        Size, ModTime)
+                .getError(),
+            std::error_code{});
+  std::unique_ptr<llvm::MemoryBuffer> Buf;
+  ASSERT_THAT_ERROR(First->read(Path, Size, ModTime).moveInto(Buf),
+                    llvm::Succeeded());
+  EXPECT_EQ(Buf->getBuffer(), "built\n");
+}
