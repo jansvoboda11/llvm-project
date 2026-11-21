@@ -27,10 +27,15 @@ InMemoryModuleCache::addPCM(llvm::StringRef Filename,
                             std::unique_ptr<llvm::MemoryBuffer> Buffer,
                             off_t Size, time_t ModTime) {
   Logger.log() << "pcm_add: " << Filename;
-  auto Insertion = PCMs.insert(
-      std::make_pair(Filename, PCM(std::move(Buffer), Size, ModTime)));
-  assert(Insertion.second && "Already has a PCM");
-  return *Insertion.first->second.Buffer;
+  auto [It, Inserted] = PCMs.try_emplace(Filename);
+  auto &PCM = It->second;
+  assert((Inserted || (!PCM.IsFinal && !PCM.Buffer)) && "Already has a PCM");
+  assert((Inserted || !isDroppedPCM(Filename, Size, ModTime)) &&
+         "Trying to add the dropped PCM again?");
+  PCM.Buffer = std::move(Buffer);
+  PCM.Size = Size;
+  PCM.ModTime = ModTime;
+  return *PCM.Buffer;
 }
 
 llvm::MemoryBuffer &
@@ -66,6 +71,14 @@ bool InMemoryModuleCache::isPCMFinal(llvm::StringRef Filename) const {
 
 bool InMemoryModuleCache::shouldBuildPCM(llvm::StringRef Filename) const {
   return getPCMState(Filename) == ToBuild;
+}
+
+bool InMemoryModuleCache::isDroppedPCM(llvm::StringRef Filename, off_t Size,
+                                       time_t ModTime) const {
+  auto I = PCMs.find(Filename);
+  assert(I != PCMs.end() && !I->second.Buffer && !I->second.IsFinal &&
+         "PCM is not dropped...");
+  return I->second.Size == Size && I->second.ModTime == ModTime;
 }
 
 bool InMemoryModuleCache::tryToDropPCM(llvm::StringRef Filename) {

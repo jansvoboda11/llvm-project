@@ -1,6 +1,7 @@
 #include "clang/DependencyScanning/InProcessModuleCache.h"
 
 #include "clang/Basic/AtomicLineLogger.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
@@ -184,4 +185,48 @@ TEST(InProcessModuleCache, FlushInBackground) {
   EXPECT_EQ(ModTime, WrittenModTime);
 
   llvm::sys::fs::remove_directories(Dir);
+}
+
+TEST(InProcessModuleCache, WriteAfterReadChangesVersion) {
+  ModuleCacheEntries Entries;
+  AtomicLineLogger Logger;
+  std::shared_ptr<ModuleCache> Reader =
+      makeInProcessModuleCache(Entries, Logger);
+  std::shared_ptr<ModuleCache> Builder =
+      makeInProcessModuleCache(Entries, Logger);
+
+  int FD;
+  llvm::SmallString<256> Path;
+  ASSERT_FALSE(llvm::sys::fs::createTemporaryFile("M", "pcm", FD, Path));
+  llvm::scope_exit RemoveFile([&] { llvm::sys::fs::remove(Path); });
+  {
+    llvm::raw_fd_ostream OS(FD, /*shouldClose=*/true);
+    OS << "stale\n";
+  }
+
+  off_t StaleSize;
+  time_t StaleModTime;
+  std::unique_ptr<llvm::MemoryBuffer> Stale;
+  ASSERT_THAT_ERROR(Reader->read(Path, StaleSize, StaleModTime).moveInto(Stale),
+                    llvm::Succeeded());
+
+  // A rebuild of the same size within the same second as the PCM on disk
+  // still needs to be told apart from it by readers that dropped the latter.
+  off_t Size;
+  time_t ModTime;
+  auto Written = Builder->write(
+      Path, llvm::MemoryBuffer::getMemBufferCopy("fresh\n", Path), Size,
+      ModTime);
+  ASSERT_EQ(Written.getError(), std::error_code{});
+  EXPECT_EQ(Size, StaleSize);
+  EXPECT_NE(ModTime, StaleModTime);
+
+  std::unique_ptr<llvm::MemoryBuffer> Fresh;
+  off_t ReadSize;
+  time_t ReadModTime;
+  ASSERT_THAT_ERROR(Reader->read(Path, ReadSize, ReadModTime).moveInto(Fresh),
+                    llvm::Succeeded());
+  EXPECT_EQ(Fresh->getBuffer(), "fresh\n");
+  EXPECT_EQ(ReadSize, Size);
+  EXPECT_EQ(ReadModTime, ModTime);
 }
