@@ -165,6 +165,8 @@ static bool computeDependenciesForDriverCommandLine(
     ArrayRef<std::string> CommandLine, DependencyConsumer &Consumer,
     DependencyActionController &Controller, DiagnosticConsumer &DiagConsumer,
     IntrusiveRefCntPtr<llvm::vfs::FileSystem> OverlayFS) {
+  // Lowering the driver command line counts as scanning work.
+  DependencyScanningService::ThreadSlot Slot(Worker.getService());
   auto FS = Worker.makeEffectiveVFS(WorkingDirectory, OverlayFS);
 
   // Compilation holds a non-owning a reference to the Driver, hence we need to
@@ -379,6 +381,7 @@ static std::optional<std::pair<IntrusiveRefCntPtr<llvm::vfs::FileSystem>,
 initByNameScanning(DependencyScanningWorker &Worker, StringRef CWD,
                    ArrayRef<std::string> CommandLine,
                    DiagnosticConsumer &DiagConsumer) {
+  DependencyScanningService::ThreadSlot Slot(Worker.getService());
   auto [OverlayFS, ModifiedCommandLine] = initVFSForByNameScanning(CommandLine);
   auto FS = Worker.makeEffectiveVFS(CWD, OverlayFS);
   std::vector<std::string> CC1CommandLine;
