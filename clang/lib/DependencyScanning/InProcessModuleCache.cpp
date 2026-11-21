@@ -431,7 +431,12 @@ public:
     }
     // Readers of the previous buffer (if any) keep it alive on their own.
     Entry.Buffer = std::move(Buffer);
+    // Readers that found the previous PCM out of date tell the new one apart
+    // by its size and modification time.
+    time_t PrevModTime = Entry.ModTime;
     Entry.ModTime = llvm::sys::toTimeT(std::chrono::system_clock::now());
+    if (Entry.State == ModuleCacheEntry::S_Read && Entry.ModTime <= PrevModTime)
+      Entry.ModTime = PrevModTime + 1;
     Entry.State = ModuleCacheEntry::S_Written;
     Entries.scheduleFlush(MapEntry);
     Size = Entry.Buffer->getBufferSize();

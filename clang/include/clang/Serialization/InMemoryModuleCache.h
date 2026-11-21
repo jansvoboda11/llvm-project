@@ -45,8 +45,6 @@ class InMemoryModuleCache : public llvm::RefCountedBase<InMemoryModuleCache> {
     bool IsFinal = false;
 
     PCM() = default;
-    PCM(std::unique_ptr<llvm::MemoryBuffer> Buffer, off_t Size, time_t ModTime)
-        : Buffer(std::move(Buffer)), Size(Size), ModTime(ModTime) {}
   };
 
   /// Cache of buffers.
@@ -57,15 +55,22 @@ class InMemoryModuleCache : public llvm::RefCountedBase<InMemoryModuleCache> {
 public:
   explicit InMemoryModuleCache(AtomicLineLogger &Logger) : Logger(Logger) {}
 
-  /// There are four states for a PCM.  It must monotonically increase.
+  /// There are four states for a PCM.  It must monotonically increase, except
+  /// that a ToBuild PCM goes back to Tentative when a different version of it
+  /// is read from disk.
   ///
   ///  1. Unknown: the PCM has neither been read from disk nor built.
   ///  2. Tentative: the PCM has been read from disk but not yet imported or
   ///     built.  It might work.
   ///  3. ToBuild: the PCM read from disk did not work but a new one has not
-  ///     been built yet.
+  ///     been built or read yet.
   ///  4. Final: indicating that the current PCM was either built in this
   ///     process or has been successfully imported.
+  ///
+  /// Dropping a PCM only rejects the version that has been read, as identified
+  /// by its size and modification time. Another compiler instance or process
+  /// sharing the module cache may build a new version in the meantime, which
+  /// may work.
   enum State { Unknown, Tentative, ToBuild, Final };
 
   /// Get the state of the PCM.
@@ -73,7 +78,8 @@ public:
 
   /// Store the PCM under the Filename.
   ///
-  /// \pre state is Unknown
+  /// \pre state is Unknown, or ToBuild and the PCM is not the dropped one (see
+  /// \c isDroppedPCM()).
   /// \post state is Tentative
   /// \return a reference to the buffer as a convenience.
   llvm::MemoryBuffer &addPCM(llvm::StringRef Filename,
@@ -117,6 +123,12 @@ public:
   ///
   /// \return true iff state is ToBuild.
   bool shouldBuildPCM(llvm::StringRef Filename) const;
+
+  /// Check whether a PCM with \p Size and \p ModTime is the version of the PCM
+  /// that has been dropped, as opposed to a new version.
+  ///
+  /// \pre state is ToBuild.
+  bool isDroppedPCM(llvm::StringRef Filename, off_t Size, time_t ModTime) const;
 };
 
 } // end namespace clang

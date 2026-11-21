@@ -177,20 +177,27 @@ AddModuleResult ModuleManager::addModule(
   time_t ModTime = ExpectedModTime;
   llvm::MemoryBuffer *ModuleBuffer = nullptr;
   std::unique_ptr<llvm::MemoryBuffer> NewFileBuffer = nullptr;
+  InMemoryModuleCache &InMemory = getModuleCache().getInMemoryModuleCache();
   if (llvm::MemoryBuffer *Buffer =
-          getModuleCache().getInMemoryModuleCache().lookupPCM(FileName, Size,
-                                                              ModTime)) {
+          InMemory.lookupPCM(FileName, Size, ModTime)) {
     ModuleBuffer = Buffer;
-  } else if (getModuleCache().getInMemoryModuleCache().shouldBuildPCM(
-                 FileName)) {
-    // Report that the module is out of date, since we tried (and failed) to
-    // import it earlier. No ModuleFile exists yet, so derive the validation
-    // status from the module kind being loaded.
-    Result.setOutOfDate(Type == MK_ExplicitModule || Type == MK_PrebuiltModule
-                            ? InputFilesValidation::Disabled
-                            : InputFilesValidation::NotStarted);
-    return Result;
   } else {
+    // We tried (and failed) to import the module earlier. An implicit module
+    // may have been rebuilt since by another compiler instance or process
+    // sharing the module cache, so read it again and only reject the version
+    // that didn't work. Others get validated like any PCM read from disk.
+    bool Dropped = InMemory.shouldBuildPCM(FileName);
+    auto ReportDropped = [&] {
+      // No ModuleFile exists yet, so derive the validation status from the
+      // module kind being loaded.
+      Result.setOutOfDate(Type == MK_ExplicitModule || Type == MK_PrebuiltModule
+                              ? InputFilesValidation::Disabled
+                              : InputFilesValidation::NotStarted);
+      return Result;
+    };
+    if (Dropped && !FileName.getImplicitModuleSuffixLength())
+      return ReportDropped();
+
     auto Buf = [&]() -> Expected<std::unique_ptr<llvm::MemoryBuffer>> {
       assert(!FileName.isInMemory() && "In-memory module not found");
 
@@ -222,10 +229,17 @@ AddModuleResult ModuleManager::addModule(
     }();
 
     if (!Buf) {
+      if (Dropped) {
+        llvm::consumeError(Buf.takeError());
+        return ReportDropped();
+      }
       Result.BufferError = llvm::toString(Buf.takeError());
       Result.K = AddModuleResult::Missing;
       return Result;
     }
+
+    if (Dropped && InMemory.isDroppedPCM(FileName, Size, ModTime))
+      return ReportDropped();
 
     // Extract the AST file now, so that the readers don't have to.
     NewFileBuffer = PCHContainerRdr.ExtractPCH(std::move(*Buf));
@@ -260,8 +274,7 @@ AddModuleResult ModuleManager::addModule(
   }
 
   if (NewFileBuffer)
-    getModuleCache().getInMemoryModuleCache().addPCM(
-        FileName, std::move(NewFileBuffer), Size, ModTime);
+    InMemory.addPCM(FileName, std::move(NewFileBuffer), Size, ModTime);
 
   // We're keeping this module. Store it in the map.
   Result.Module = Modules[*FileKey] = NewModule.get();
