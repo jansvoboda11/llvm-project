@@ -455,12 +455,22 @@ public:
       off_t ReadSize;
       time_t ReadModTime;
       auto ReadBuffer = readImpl(FileName, ReadSize, ReadModTime);
-      if (!ReadBuffer)
-        return ReadBuffer.takeError();
-      Entry.Buffer = std::move(*ReadBuffer);
-      Entry.ModTime = ReadModTime;
-      Entry.State = ModuleCacheEntry::S_Read;
+      if (!ReadBuffer) {
+        // Remember the failure. Otherwise a PCM that another process writes
+        // in the meantime would be missing for some readers and present for
+        // others. The readers it was missing for drop the PCMs importing it,
+        // while the others may rebuild those against it, and the rebuilt PCMs
+        // would then be out of date for the former.
+        Entry.ReadError = llvm::errorToErrorCode(ReadBuffer.takeError());
+        Entry.State = ModuleCacheEntry::S_ReadFailed;
+      } else {
+        Entry.Buffer = std::move(*ReadBuffer);
+        Entry.ModTime = ReadModTime;
+        Entry.State = ModuleCacheEntry::S_Read;
+      }
     }
+    if (Entry.State == ModuleCacheEntry::S_ReadFailed)
+      return llvm::errorCodeToError(Entry.ReadError);
     Size = Entry.Buffer->getBufferSize();
     ModTime = Entry.ModTime;
     return std::make_unique<SharedMemoryBuffer>(Entry.Buffer);

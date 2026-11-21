@@ -47,6 +47,10 @@ struct ModuleCacheEntry {
   enum {
     S_Unknown,
     S_Read,
+    /// Reading from disk failed. Until the PCM gets written in-process, every
+    /// reader gets the same error, even if the file shows up on disk later:
+    /// readers that saw it missing have already dropped the PCMs importing it.
+    S_ReadFailed,
     /// Written to the module cache, but only kept in memory.
     S_Written,
     /// Written to the module cache and flushed to disk.
@@ -58,6 +62,8 @@ struct ModuleCacheEntry {
   std::shared_ptr<const llvm::MemoryBuffer> Buffer;
   /// The modification time of the entry.
   time_t ModTime = 0;
+  /// Why reading the PCM from disk failed, in \c S_ReadFailed.
+  std::error_code ReadError;
 
   /// The build of this PCM that has been scheduled, but not started yet. It
   /// holds the lock of this entry. Guarded by \c Mutex.
@@ -67,6 +73,14 @@ struct ModuleCacheEntry {
 using ModuleCacheMapEntry =
     llvm::StringMapEntry<std::unique_ptr<ModuleCacheEntry>>;
 
+/// The PCMs of the module cache shared by all compiler instances of a
+/// dependency scanning service.
+///
+/// They are a snapshot of the module cache on disk, taken the first time each
+/// PCM is read, whether that succeeds or not. Afterwards, only PCMs written in
+/// this process change them. What other processes write to the module cache in
+/// the meantime stays invisible, so that all compiler instances of the service
+/// agree on whether a PCM exists and what it contains.
 struct ModuleCacheEntries {
   std::mutex Mutex;
   llvm::StringMap<std::unique_ptr<ModuleCacheEntry>> Map;
