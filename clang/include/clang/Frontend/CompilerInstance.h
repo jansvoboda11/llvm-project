@@ -998,6 +998,16 @@ public:
   executeModuleCompile(CompilerInstance &Instance, StringRef ModuleName,
                        StringRef ModuleFileName);
 
+  /// Hands the PCM compiled for \p ModuleFileName to the module cache of
+  /// \p Instance, as opposed to writing it to disk behind the back of the
+  /// cache, and updates its timestamp when validating once per build session.
+  /// Returns the module cache's view of the written PCM, and sets \p Size and
+  /// \p ModTime like \c ModuleCache::write() does.
+  static llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>>
+  writeCompiledModule(CompilerInstance &Instance, StringRef ModuleFileName,
+                      std::unique_ptr<llvm::MemoryBuffer> Buffer, off_t &Size,
+                      time_t &ModTime);
+
   ModuleLoadResult loadModule(SourceLocation ImportLoc, ModuleIdPath Path,
                               Module::NameVisibilityKind Visibility,
                               bool IsInclusionDirective) override;
