@@ -676,13 +676,16 @@ struct AsyncModuleCompile : PPCallbacks {
                   ModController = std::move(ModController), Service = &Service,
                   Compiles = &Compiles,
                   ModuleName = M->getTopLevelModuleName().str(),
-                  PCMPath = ModuleFileName.str().str()] {
+                  PCMPath = ModuleFileName.str().str()]() mutable {
       llvm::CrashRecoveryContext CRC;
       (void)CRC.RunSafely([&] {
         // Quickly discovers and compiles modules for the real scan below.
         SingleModuleWithAsyncModuleCompiles Action1(*Service, *ModController,
                                                     *Compiles);
         (void)ModCI1->ExecuteAction(Action1);
+        // The instance holds on to everything it loaded. Nothing needs it
+        // anymore, and the compile is about to load its own.
+        ModCI1.reset();
         // The real scan below. This goes through the same steps as the
         // synchronous implicit build in CompilerInstance: the PCM is handed
         // to the module cache (as opposed to being written to disk behind
