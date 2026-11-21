@@ -18,6 +18,7 @@
 // RUN:   -log-path=%t/log-1.txt > %t/async-1.json
 // RUN: diff -u %t/sync.json %t/async-1.json
 // RUN: not grep "async pcm_compile" %t/log-1.txt
+// RUN: not grep "prescan_modules" %t/log-1.txt
 
 // RUN: rm -rf %t/module-cache
 // RUN: clang-scan-deps -compilation-database %t/cdb.json -j 2 \
