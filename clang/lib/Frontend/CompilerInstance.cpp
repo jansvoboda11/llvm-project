@@ -1382,6 +1382,22 @@ CompilerInstance::executeModuleCompile(CompilerInstance &Instance,
       /*RequiresNullTerminator=*/false);
 }
 
+llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>>
+CompilerInstance::writeCompiledModule(
+    CompilerInstance &Instance, StringRef ModuleFileName,
+    std::unique_ptr<llvm::MemoryBuffer> Buffer, off_t &Size, time_t &ModTime) {
+  ModuleCache &ModCache = Instance.getModuleCache();
+  llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> Written =
+      ModCache.write(ModuleFileName, std::move(Buffer), Size, ModTime);
+  if (!Written)
+    return Written;
+
+  // The module is built successfully, we can update its timestamp now.
+  if (Instance.getHeaderSearchOpts().ModulesValidateOncePerBuildSession)
+    ModCache.updateModuleTimestamp(ModuleFileName);
+  return Written;
+}
+
 std::unique_ptr<llvm::MemoryBuffer>
 CompilerInstance::compileModule(SourceLocation ImportLoc, StringRef ModuleName,
                                 StringRef ModuleFileName,
@@ -1590,8 +1606,8 @@ static bool compileModuleImpl(CompilerInstance &ImportingInstance,
   off_t Size;
   time_t ModTime;
   llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> Written =
-      ImportingInstance.getModuleCache().write(
-          ModuleFileName, std::move(Buffer), Size, ModTime);
+      CompilerInstance::writeCompiledModule(ImportingInstance, ModuleFileName,
+                                            std::move(Buffer), Size, ModTime);
   if (!Written) {
     ImportingInstance.getDiagnostics().Report(ModuleNameLoc,
                                               diag::err_module_not_written)
@@ -1600,14 +1616,6 @@ static bool compileModuleImpl(CompilerInstance &ImportingInstance,
     return false;
   }
   Buffer = std::move(*Written);
-
-  // The module is built successfully, we can update its timestamp now.
-  if (ImportingInstance.getPreprocessor()
-          .getHeaderSearchInfo()
-          .getHeaderSearchOpts()
-          .ModulesValidateOncePerBuildSession) {
-    ImportingInstance.getModuleCache().updateModuleTimestamp(ModuleFileName);
-  }
 
   // Readers use the module cache's view of the written PCM. Extracting the AST
   // file (which may be wrapped in an object file) isn't strictly necessary, but

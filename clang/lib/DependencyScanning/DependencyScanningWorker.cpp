@@ -791,6 +791,60 @@ struct SingleTUWithAsyncModuleCompiles : PreprocessOnlyAction {
   bool BeginSourceFileAction(CompilerInstance &CI) override;
 };
 
+/// The asynchronous compile of a module, scheduled by \c AsyncModuleCompile.
+struct AsyncModuleCompileJob {
+  DependencyScanningService *Service;
+  /// The lock of the PCM, taken when the compile got scheduled. It belongs to
+  /// the module cache of the instances below, but only refers to objects
+  /// managed by the service, which outlives the job.
+  std::unique_ptr<llvm::AdvisoryLock> Lock;
+  std::unique_ptr<DiagnosticConsumer> DC;
+  std::unique_ptr<DiagnosticConsumer> PrescanDC;
+  /// Discovers the imports of the module and schedules their compiles.
+  std::unique_ptr<CompilerInstance> ModCI1;
+  /// Compiles the module.
+  std::unique_ptr<CompilerInstance> ModCI2;
+  std::unique_ptr<DependencyActionController> ModController;
+  ScanVFSLayers Layers;
+  /// Whether the module cache of the instances above discards what they
+  /// build.
+  std::function<bool()> IsAbandoned;
+  std::string ModuleName;
+  std::string PCMPath;
+
+  void run();
+};
+
+void AsyncModuleCompileJob::run() {
+  // The compile wouldn't see the overlay anyway.
+  if (IsAbandoned && IsAbandoned())
+    return;
+  llvm::CrashRecoveryContext CRC;
+  (void)CRC.RunSafely([&] {
+    // Quickly discovers and compiles modules for the real scan below.
+    SingleModuleWithAsyncModuleCompiles Action1(*Service, *ModController,
+                                                Layers);
+    (void)ModCI1->ExecuteAction(Action1);
+    // The instance holds on to everything it loaded. Nothing needs it anymore,
+    // and the compile is about to load its own.
+    ModCI1.reset();
+    // The real scan below. This goes through the same steps as the
+    // synchronous implicit build in CompilerInstance, so that other scans can
+    // tell the PCM has been built during this session.
+    ModCI2->getPreprocessorOpts().SingleModuleParseMode = false;
+    ModCI2->getModuleCache().getLogger().log()
+        << "async pcm_compile: " << PCMPath;
+    std::unique_ptr<llvm::MemoryBuffer> PCM =
+        CompilerInstance::executeModuleCompile(*ModCI2, ModuleName, PCMPath);
+    if (!PCM)
+      return;
+    off_t Size;
+    time_t ModTime;
+    (void)CompilerInstance::writeCompiledModule(*ModCI2, PCMPath,
+                                                std::move(PCM), Size, ModTime);
+  });
+}
+
 /// The preprocessor callback that takes care of initiating an asynchronous
 /// module compilation if needed.
 struct AsyncModuleCompile : PPCallbacks {
@@ -916,61 +970,26 @@ struct AsyncModuleCompile : PPCallbacks {
         SourceLocation(), M, ModuleFileName,
         CompilerInstance::ThreadSafeCloneConfig(VFS, *DC, std::move(MC)));
 
-    auto ModController = Controller.clone();
+    auto Job = std::make_unique<AsyncModuleCompileJob>();
+    Job->Service = &Service;
+    Job->Lock = std::move(Lock);
+    Job->DC = std::move(DC);
+    Job->PrescanDC = std::move(PrescanDC);
+    Job->ModCI1 = std::move(ModCI1);
+    Job->ModCI2 = std::move(ModCI2);
+    Job->ModController = Controller.clone();
+    Job->Layers = Layers;
+    Job->IsAbandoned = std::move(IsAbandoned);
+    Job->ModuleName = M->getTopLevelModuleName().str();
+    Job->PCMPath = ModuleFileName.str().str();
 
-    // Note: This lock belongs to a module cache that might not outlive the
-    // compile. This works, because the in-process lock only refers to objects
-    // managed by the service, which does outlive the compile.
-    //
     // The lock is acquired now (as opposed to when the compile starts) so
     // that nobody else starts compiling the module in the meantime. Whoever
     // ends up waiting for it before the compile starts runs the compile in
     // place.
-    llvm::unique_function<void()> Compile =
-        [Lock = std::move(Lock), ModCI1 = std::move(ModCI1),
-         ModCI2 = std::move(ModCI2), DC = std::move(DC),
-         PrescanDC = std::move(PrescanDC),
-         ModController = std::move(ModController), Service = &Service,
-         Layers = Layers, IsAbandoned = std::move(IsAbandoned),
-         ModuleName = M->getTopLevelModuleName().str(),
-         PCMPath = ModuleFileName.str().str()]() mutable {
-          // The compile wouldn't see the overlay anyway.
-          if (IsAbandoned && IsAbandoned())
-            return;
-          llvm::CrashRecoveryContext CRC;
-          (void)CRC.RunSafely([&] {
-            // Quickly discovers and compiles modules for the real scan below.
-            SingleModuleWithAsyncModuleCompiles Action1(*Service,
-                                                        *ModController, Layers);
-            (void)ModCI1->ExecuteAction(Action1);
-            // The instance holds on to everything it loaded. Nothing needs it
-            // anymore, and the compile is about to load its own.
-            ModCI1.reset();
-            // The real scan below. This goes through the same steps as the
-            // synchronous implicit build in CompilerInstance: the PCM is handed
-            // to the module cache (as opposed to being written to disk behind
-            // its back) and gets its timestamp updated, so that other scans can
-            // tell it has been built during this session.
-            ModCI2->getPreprocessorOpts().SingleModuleParseMode = false;
-            ModuleCache &ModCache = ModCI2->getModuleCache();
-            ModCache.getLogger().log() << "async pcm_compile: " << PCMPath;
-            std::unique_ptr<llvm::MemoryBuffer> PCM =
-                CompilerInstance::executeModuleCompile(*ModCI2, ModuleName,
-                                                       PCMPath);
-            if (!PCM)
-              return;
-            off_t Size;
-            time_t ModTime;
-            if (!ModCache.write(PCMPath, std::move(PCM), Size, ModTime))
-              return;
-            if (ModCI2->getHeaderSearchOpts()
-                    .ModulesValidateOncePerBuildSession)
-              ModCache.updateModuleTimestamp(PCMPath);
-          });
-        };
     Service.scheduleAsyncModuleCompile(
-        Service.getModuleCacheEntries().deferBuild(ModuleFileName,
-                                                   std::move(Compile)));
+        Service.getModuleCacheEntries().deferBuild(
+            ModuleFileName, [Job = std::move(Job)] { Job->run(); }));
   }
 };
 
