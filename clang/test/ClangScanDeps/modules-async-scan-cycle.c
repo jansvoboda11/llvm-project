@@ -10,10 +10,10 @@
 // RUN: split-file %s %t
 // RUN: sed -e "s|DIR|%/t|g" %t/cdb.json.in > %t/cdb.json
 
-// RUN: not clang-scan-deps -compilation-database %t/cdb.json -j 1 \
+// RUN: not clang-scan-deps -compilation-database %t/cdb.json -j 2 \
 // RUN:   -format experimental-full -async-scan-modules 2>&1 | FileCheck %s
 // RUN: rm -rf %t/module-cache
-// RUN: not clang-scan-deps -compilation-database %t/cdb.json -j 2 \
+// RUN: not clang-scan-deps -compilation-database %t/cdb.json -j 4 \
 // RUN:   -format experimental-full -async-scan-modules 2>&1 | FileCheck %s
 
 // CHECK: fatal error: cyclic dependency in module 'A': A -> B -> C -> A

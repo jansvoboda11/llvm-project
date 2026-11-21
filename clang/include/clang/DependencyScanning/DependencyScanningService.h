@@ -103,7 +103,8 @@ struct DependencyScanningServiceOptions {
   /// used from and the threads compiling modules: workers called from more
   /// threads than this wait for their turn, and a thread blocked waiting for
   /// a module being compiled by another thread lets another one run in its
-  /// place. Zero means one per core.
+  /// place. Zero means one per core. With just one thread, modules are
+  /// scanned synchronously regardless of \c AsyncScanModules.
   unsigned AsyncScanModulesThreads = 0;
   /// The build session timestamp for validate-once-per-build-session logic.
   std::time_t BuildSessionTimestamp; // = std::chrono::system_clock::now();

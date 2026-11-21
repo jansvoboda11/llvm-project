@@ -215,6 +215,11 @@ DependencyScanningService::DependencyScanningService(
   ModCacheEntries.BuildSessionTimestamp = this->Opts.BuildSessionTimestamp;
   if (this->Opts.FlushModuleCache)
     ModCacheEntries.startBackgroundFlushing(Logger);
+  // With a single thread to run on, discovering modules ahead of compiling
+  // them can't make anything run in parallel. It would only add work.
+  if (llvm::hardware_concurrency(this->Opts.AsyncScanModulesThreads)
+          .compute_thread_count() < 2)
+    this->Opts.AsyncScanModules = false;
   if (this->Opts.AsyncScanModules) {
     AsyncCompilePool = std::make_unique<AsyncModuleCompilePool>(
         llvm::hardware_concurrency(this->Opts.AsyncScanModulesThreads)
