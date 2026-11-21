@@ -12,6 +12,7 @@
 #include "clang/Basic/AtomicLineLogger.h"
 #include "clang/DependencyScanning/DependencyScanningFilesystem.h"
 #include "clang/DependencyScanning/InProcessModuleCache.h"
+#include "clang/Frontend/ModuleBuildFailures.h"
 #include "llvm/ADT/BitmaskEnum.h"
 
 namespace clang {
@@ -158,6 +159,12 @@ public:
 
   ModuleCacheEntries &getModuleCacheEntries() { return ModCacheEntries; }
 
+  /// The module files that asynchronous compiles failed to build. Only they
+  /// consult this: scans still build these modules, to diagnose the failure.
+  const std::shared_ptr<ModuleBuildFailures> &getAsyncModuleBuildFailures() {
+    return AsyncModuleBuildFailures;
+  }
+
   /// Add a path that changed since the previous scan, so that cached scanning
   /// modules depending on it are rebuilt. Requires
   /// \c ValidateAgainstInvalidatedPaths.
@@ -182,6 +189,9 @@ private:
   DependencyScanningFilesystemSharedCache SharedCache;
   /// The global module cache entries.
   ModuleCacheEntries ModCacheEntries;
+  /// See \c getAsyncModuleBuildFailures().
+  std::shared_ptr<ModuleBuildFailures> AsyncModuleBuildFailures =
+      std::make_shared<ModuleBuildFailures>();
   /// The logger of dependency scanning actions.
   AtomicLineLogger Logger;
   /// The threads compiling modules asynchronously.
