@@ -221,6 +221,13 @@ class CompilerInstance : public ModuleLoader {
   /// produced to generate imported modules before they are executed.
   GenModuleActionWrapperFunc GenModuleActionWrapper;
 
+  using BeforeModuleCompileFunc =
+      std::function<void(Module &M, const ModuleFileName &FileName)>;
+
+  /// An optional callback function invoked right before this instance compiles
+  /// a module implicitly.
+  BeforeModuleCompileFunc BeforeModuleCompile;
+
   CompilerInstance(const CompilerInstance &) = delete;
   void operator=(const CompilerInstance &) = delete;
 public:
@@ -1023,6 +1030,14 @@ public:
 
   GenModuleActionWrapperFunc getGenModuleActionWrapper() const {
     return GenModuleActionWrapper;
+  }
+
+  /// Sets the function to invoke right before this instance compiles a module
+  /// implicitly, because its PCM is missing or out of date. It is given the
+  /// top-level module and the path of its PCM. It is not passed along to the
+  /// instances compiling the modules.
+  void setBeforeModuleCompile(BeforeModuleCompileFunc Callback) {
+    BeforeModuleCompile = std::move(Callback);
   }
 
   void addDependencyCollector(std::shared_ptr<DependencyCollector> Listener) {

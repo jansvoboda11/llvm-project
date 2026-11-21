@@ -854,6 +854,13 @@ struct AsyncModuleCompile : PPCallbacks {
       return;
     }
 
+    scheduleCompile(M, ModuleFileName);
+  }
+
+  /// Schedules the asynchronous compile of the top-level module \p M, whose
+  /// PCM is known not to be usable as is, unless someone else is compiling
+  /// it already.
+  void scheduleCompile(Module *M, const ModuleFileName &ModuleFileName) {
     // Once the scan returns, the caller may modify or destroy its overlay,
     // which the compile can't access anymore. Don't write a PCM that could
     // depend on what the compile failed to see then.
@@ -1154,6 +1161,7 @@ class CompilerInstanceWithContext {
   }
 
   void prescanModulesAsync(DependencyActionController &Controller) {
+    Worker.Service.getLogger().log() << "prescan_modules: " << CommandLine[0];
     auto ModCache = makeInProcessModuleCache(
         Worker.Service.getModuleCacheEntries(), Worker.Service.getLogger());
     CompilerInstance PrescanCI(
@@ -1173,39 +1181,6 @@ class CompilerInstanceWithContext {
 
     runTUModulePrescan(PrescanCI, Worker.Service, Controller,
                        {Worker.MakeLocalFS, ScanOverlayFS});
-  }
-
-  /// Compiles the module \p ModuleName asynchronously if its PCM is out of
-  /// date. The compile discovers the imports of the module and compiles them
-  /// asynchronously in turn.
-  void prescanModuleAsync(StringRef ModuleName,
-                          DependencyActionController &Controller) {
-    auto ModCache = makeInProcessModuleCache(
-        Worker.Service.getModuleCacheEntries(), Worker.Service.getLogger());
-    CompilerInstance PrescanCI(
-        std::make_shared<CompilerInvocation>(CIPtr->getInvocation()),
-        Worker.PCHContainerOps, std::move(ModCache));
-
-    DiagnosticConsumer DiagConsumer;
-    initializeScanCompilerInstance(PrescanCI, ScanFS, &DiagConsumer,
-                                   Worker.Service, Worker.DepFS);
-    if (!PrescanCI.createTarget())
-      return;
-
-    // Import the module in single-module-parse-mode, which hands it over to
-    // the asynchronous compiles instead of loading it.
-    SingleTUWithAsyncModuleCompiles Action(Worker.Service, Controller,
-                                           {Worker.MakeLocalFS, ScanOverlayFS});
-    if (!Action.BeginSourceFile(PrescanCI,
-                                PrescanCI.getFrontendOpts().Inputs[0]))
-      return;
-    Preprocessor &PP = PrescanCI.getPreprocessor();
-    SourceManager &SM = PP.getSourceManager();
-    SourceLocation Loc = SM.getLocForStartOfFile(SM.getMainFileID());
-    IdentifierLoc Path[] = {{Loc, PP.getIdentifierInfo(ModuleName)}};
-    (void)PrescanCI.loadModule(Loc, Path, Module::Hidden,
-                               /*IsInclusionDirective=*/false);
-    Action.EndSourceFile();
   }
 
   /// Whether modules can be compiled asynchronously on behalf of this scan.
@@ -1327,13 +1302,24 @@ public:
     }
 
     // Loading the module compiles it (and everything it imports, one module
-    // after another) on this thread. Hand the compile over to the
-    // asynchronous compiles first, which discover the imports of the module
-    // up front and compile them in parallel. This thread then ends up waiting
-    // for the result, or running the compile itself if no other thread picked
-    // it up yet.
+    // after another) on this thread. If it comes to that, hand the compile
+    // over to the machinery for asynchronous compiles instead, which is able
+    // to discover the imports of the module up front and compile them in
+    // parallel. This thread then ends up waiting for the result, or running
+    // the compile itself if no other thread picked it up yet.
     if (canPrescanModulesAsync())
-      prescanModuleAsync(ModuleName, Controller);
+      CI.setBeforeModuleCompile(
+          [&, this](Module &M, const ModuleFileName &FileName) {
+            if (M.getTopLevelModuleName() != ModuleName)
+              return;
+            Worker.Service.getLogger().log()
+                << "async scan_by_name: " << ModuleName;
+            AsyncModuleCompile(CI, Worker.Service, Controller,
+                               {Worker.MakeLocalFS, ScanOverlayFS})
+                .scheduleCompile(&M, FileName);
+          });
+    llvm::scope_exit ResetBeforeModuleCompile(
+        [&] { CI.setBeforeModuleCompile(nullptr); });
 
     SrcLocOffset++;
     SmallVector<IdentifierLoc, 2> Path;
@@ -1379,8 +1365,18 @@ public:
     assert(CIPtr && "CIPtr must be initialized before calling this method");
     auto &CI = *CIPtr;
 
+    // Discovering the modules to compile asynchronously costs an extra
+    // preprocessing pass over the TU, which is wasted whenever all the PCMs
+    // turn out to be up-to-date. Only do that once the scan is about to
+    // compile a module (and to block on it).
     if (canPrescanModulesAsync())
-      prescanModulesAsync(Controller);
+      CI.setBeforeModuleCompile([this, &Controller, Prescanned = false](
+                                    Module &, const ModuleFileName &) mutable {
+        if (!std::exchange(Prescanned, true))
+          prescanModulesAsync(Controller);
+      });
+    llvm::scope_exit ResetBeforeModuleCompile(
+        [&] { CI.setBeforeModuleCompile(nullptr); });
 
     auto MDC = initializeScanInstanceDependencyCollector(
         CI, std::make_unique<DependencyOutputOptions>(*OutputOpts),

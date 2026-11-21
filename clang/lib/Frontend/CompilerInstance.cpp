@@ -2112,6 +2112,9 @@ ModuleLoadResult CompilerInstance::findOrCompileModuleAndReadAST(
     return nullptr;
   }
 
+  if (BeforeModuleCompile)
+    BeforeModuleCompile(*M, ModuleFilename);
+
   // Try to compile and then read the AST.
   if (!compileModuleAndReadAST(*this, ImportLoc, ModuleNameLoc, M,
                                ModuleFilename)) {
