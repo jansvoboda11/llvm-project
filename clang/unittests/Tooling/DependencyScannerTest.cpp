@@ -26,7 +26,9 @@
 #include "llvm/Testing/Support/Error.h"
 #include "gtest/gtest.h"
 #include <algorithm>
+#include <atomic>
 #include <string>
+#include <thread>
 
 using namespace clang;
 using namespace tooling;
@@ -338,6 +340,118 @@ TEST(DependencyScanner, ScanDepsTUBufferOverlayReachesScan) {
   ASSERT_TRUE(Result.has_value());
   EXPECT_TRUE(llvm::any_of(Result->FileDeps,
                            [](StringRef F) { return F.contains("tu.c"); }));
+}
+
+// Scans the same translation units from several threads, synchronously and
+// with modules compiled asynchronously (with fewer threads allowed to run than
+// there are scans, so that they keep handing their slots over), and expects
+// the very same module graphs.
+TEST(DependencyScanner, AsyncScanMatchesSyncUnderContention) {
+  SmallString<128> Root;
+  ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory("async-stress", Root));
+  auto Path = [&](StringRef Rel) {
+    SmallString<128> P(Root);
+    llvm::sys::path::append(P, Rel);
+    llvm::sys::path::native(P);
+    return std::string(P);
+  };
+  auto Write = [&](StringRef Rel, StringRef Contents) {
+    ASSERT_FALSE(llvm::sys::fs::create_directories(
+        llvm::sys::path::parent_path(Path(Rel))));
+    std::error_code EC;
+    llvm::raw_fd_ostream OS(Path(Rel), EC);
+    ASSERT_FALSE(EC);
+    OS << Contents;
+  };
+
+  // A chain M0 -> M1 -> ... with shortcuts, so that modules are reachable
+  // through several importers at once.
+  constexpr unsigned NumModules = 12, NumContexts = 4, NumTUs = 6;
+  std::string ModuleMap;
+  for (unsigned I = 0; I != NumModules; ++I) {
+    ModuleMap += llvm::formatv("module M{0} {{ header \"m{0}.h\" }\n", I);
+    std::string Header = llvm::formatv("#ifndef M{0}_H\n#define M{0}_H\n", I);
+    for (unsigned Next : {I + 1, I + 3, I + 4})
+      if (Next < NumModules)
+        Header += llvm::formatv("#include \"m{0}.h\"\n", Next);
+    Header += "#if CTX % 2\nvoid odd(void);\n#endif\n#endif\n";
+    Write(llvm::formatv("include/m{0}.h", I).str(), Header);
+  }
+  Write("include/module.modulemap", ModuleMap);
+  for (unsigned T = 0; T != NumTUs; ++T)
+    Write(llvm::formatv("tu{0}.c", T).str(),
+          llvm::formatv("#include \"m{0}.h\"\n#include \"m{1}.h\"\n", T,
+                        (T * 5 + 2) % NumModules)
+              .str());
+
+  using Graph = std::vector<std::string>;
+  auto Scan = [&](bool Async, StringRef CacheDir) {
+    std::vector<Graph> Results(NumContexts * NumTUs);
+    DependencyScanningServiceOptions Opts;
+    Opts.AsyncScanModules = Async;
+    Opts.AsyncScanModulesThreads = 3;
+    Opts.FlushModuleCache = false;
+    DependencyScanningService Service(std::move(Opts));
+    std::atomic<unsigned> Next = 0;
+    std::atomic<bool> Failed = false;
+    std::vector<std::thread> Threads;
+    for (unsigned Thread = 0; Thread != 6; ++Thread)
+      Threads.emplace_back([&] {
+        DependencyScanningTool ScanTool(Service);
+        for (unsigned I = Next++; I < Results.size(); I = Next++) {
+          unsigned Ctx = I % NumContexts, TU = I / NumContexts;
+          std::vector<std::string> CommandLine = {
+              "clang",
+              "-fmodules",
+              "-fmodules-cache-path=" + Path(CacheDir),
+              "-I" + Path("include"),
+              "-DCTX=" + std::to_string(Ctx),
+              "-c",
+              Path(llvm::formatv("tu{0}.c", TU).str()),
+              "-o",
+              "tu.o"};
+          TextDiagnosticBuffer DiagConsumer;
+          auto LookupOutput = [&](const ModuleDeps &MD, ModuleOutputKind) {
+            return Path("out/" + MD.ID.ModuleName + ".pcm");
+          };
+          auto Result = ScanTool.getTranslationUnitDependencies(
+              CommandLine, Root, DiagConsumer, {}, LookupOutput);
+          if (!Result) {
+            Failed = true;
+            continue;
+          }
+          Graph &G = Results[I];
+          for (const ModuleDeps &MD : Result->ModuleGraph) {
+            std::string Line = MD.ID.ModuleName + "@" + MD.ID.ContextHash + ":";
+            for (const ModuleID &Dep : MD.ClangModuleDeps)
+              Line += " " + Dep.ModuleName;
+            MD.forEachFileDep([&](StringRef File) {
+              Line += " " + llvm::sys::path::filename(File).str();
+            });
+            G.push_back(std::move(Line));
+          }
+          llvm::sort(G);
+        }
+      });
+    for (std::thread &Thread : Threads)
+      Thread.join();
+    EXPECT_FALSE(Failed);
+    return Results;
+  };
+
+  std::vector<Graph> Sync = Scan(false, "cache-sync");
+  for (unsigned Round = 0; Round != 3; ++Round) {
+    SCOPED_TRACE(Round);
+    std::vector<Graph> Async =
+        Scan(true, llvm::formatv("cache-async-{0}", Round).str());
+    ASSERT_EQ(Sync.size(), Async.size());
+    for (unsigned I = 0; I != Sync.size(); ++I) {
+      EXPECT_FALSE(Sync[I].empty());
+      EXPECT_EQ(Sync[I], Async[I]) << "scan " << I;
+    }
+  }
+
+  llvm::sys::fs::remove_directories(Root);
 }
 
 // A service is tied to a single build, so a path invalidated after the service

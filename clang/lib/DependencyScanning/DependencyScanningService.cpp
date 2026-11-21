@@ -52,16 +52,37 @@ DependencyScanningServiceOptions::DependencyScanningServiceOptions()
 
 namespace clang {
 namespace dependencies {
-/// The threads compiling modules asynchronously.
+/// The threads compiling modules asynchronously, and the budget of running
+/// threads they share with everything else the service is used for.
 ///
-/// Unlike a regular thread pool, this limits the number of threads that are
-/// able to make progress rather than the number of threads: while a thread
-/// is blocked waiting for a module compiled by someone else, another thread
-/// may take its place. Otherwise deep import chains would tie up all threads
-/// in waiting, and wide ones would be compiled one module at a time.
+/// The budget limits the number of threads that are able to make progress
+/// rather than the number of threads. Every thread doing work on behalf of
+/// the service (scanning a TU, compiling a module) holds one of
+/// \c MaxRunnable slots. A thread that is about to block waiting for a module
+/// compiled by someone else gives its slot up and takes one again once it
+/// resumes. This keeps the service within the number of cores it was given,
+/// while deep import chains don't tie up the slots in waiting and wide ones
+/// don't get compiled one module at a time.
 class AsyncModuleCompilePool {
+public:
+  /// What a slot is requested for, most important first.
+  enum SlotKind {
+    /// Resuming after waiting for a module lock. This thread may own other
+    /// module locks, so nothing else should get in its way.
+    SK_Resume,
+    /// Running a queued module compile. Only used by the threads of the pool.
+    SK_Compile,
+    /// Scanning on behalf of the client.
+    SK_Scan,
+  };
+
+private:
   std::mutex Mutex;
-  std::condition_variable CondVar;
+  /// Signalled when a thread of the pool may pick up a task.
+  std::condition_variable TaskCV;
+  /// Signalled when a thread waiting for a slot of the given kind may take it.
+  std::condition_variable SlotCV[SK_Scan + 1];
+  unsigned NumWaiting[SK_Scan + 1] = {};
   std::deque<std::function<void()>> Queue;
   std::vector<llvm::thread> Threads;
   const unsigned MaxRunnable;
@@ -70,47 +91,71 @@ class AsyncModuleCompilePool {
   /// Once all threads are blocked, queued compiles are left to whoever ends up
   /// waiting for them.
   const unsigned MaxThreads;
-  /// The number of threads currently running a task.
-  unsigned NumBusy = 0;
-  /// The number of threads currently waiting for a task.
+  /// The number of slots taken.
+  unsigned NumRunning = 0;
+  /// The number of threads of the pool waiting for a task, including those
+  /// that have been spawned but did not start waiting yet.
   unsigned NumIdle = 0;
-  /// The number of threads (of this pool or not) blocked on a module lock.
-  unsigned NumBlocked = 0;
   bool ShuttingDown = false;
 
-  bool mayStartTask() const { return NumBusy < MaxRunnable + NumBlocked; }
+  /// Whether the queue is going to be served by a thread of the pool.
+  bool queueIsServed() const {
+    return !Queue.empty() && (NumIdle != 0 || Threads.size() < MaxThreads);
+  }
 
-  void spawnThreadIfNeeded() {
-    // No new threads once the destructor started joining them.
-    if (ShuttingDown || Queue.empty() || NumIdle != 0 || !mayStartTask() ||
-        Threads.size() >= MaxThreads)
+  bool maySlotBeTaken(SlotKind Kind) const {
+    if (NumRunning >= MaxRunnable)
+      return false;
+    if (Kind > SK_Resume && NumWaiting[SK_Resume] != 0)
+      return false;
+    if (Kind > SK_Compile && queueIsServed())
+      return false;
+    return true;
+  }
+
+  /// Hands a free slot (if any) to whoever is next in line. Must be called
+  /// after every change to the state above.
+  void wakeNext() {
+    if (NumRunning >= MaxRunnable)
       return;
-    // The thread is idle until it picks up a task. Counting it right away
-    // keeps the tasks scheduled in the meantime from spawning more threads.
-    ++NumIdle;
-    Threads.emplace_back(std::optional<unsigned>(DesiredStackSize),
-                         [this] { processTasks(); });
+    if (NumWaiting[SK_Resume] != 0)
+      return SlotCV[SK_Resume].notify_one();
+    if (!Queue.empty()) {
+      if (NumIdle != 0)
+        return TaskCV.notify_one();
+      // No new threads once the destructor started joining them.
+      if (!ShuttingDown && Threads.size() < MaxThreads) {
+        ++NumIdle;
+        Threads.emplace_back(std::optional<unsigned>(DesiredStackSize),
+                             [this] { processTasks(); });
+        return;
+      }
+    }
+    if (NumWaiting[SK_Scan] != 0)
+      return SlotCV[SK_Scan].notify_one();
   }
 
   void processTasks() {
     noteBottomOfStack(/*ForceSet=*/true);
     std::unique_lock<std::mutex> Lock(Mutex);
     while (true) {
-      CondVar.wait(Lock, [&] {
-        return ShuttingDown || (!Queue.empty() && mayStartTask());
+      TaskCV.wait(Lock, [&] {
+        return ShuttingDown || (!Queue.empty() && maySlotBeTaken(SK_Compile));
       });
       --NumIdle;
       if (Queue.empty())
         return;
       std::function<void()> Task = std::move(Queue.front());
       Queue.pop_front();
-      ++NumBusy;
+      ++NumRunning;
+      wakeNext();
       Lock.unlock();
       Task();
       Task = nullptr;
       Lock.lock();
-      --NumBusy;
+      --NumRunning;
       ++NumIdle;
+      wakeNext();
     }
   }
 
@@ -123,40 +168,40 @@ public:
       std::lock_guard<std::mutex> Lock(Mutex);
       ShuttingDown = true;
     }
-    CondVar.notify_all();
+    TaskCV.notify_all();
     for (llvm::thread &Thread : Threads)
       Thread.join();
   }
 
   void async(std::function<void()> Task) {
-    {
-      std::unique_lock<std::mutex> Lock(Mutex);
-      if (ShuttingDown) {
-        // Scheduled by a task that was still running when the destructor got
-        // called. There might be no thread left to pick this up, so run it
-        // here. Deferred builds are cancelled at this point, so this merely
-        // makes the task release its resources.
-        Lock.unlock();
-        Task();
-        return;
-      }
-      Queue.push_back(std::move(Task));
-      spawnThreadIfNeeded();
+    std::unique_lock<std::mutex> Lock(Mutex);
+    if (ShuttingDown) {
+      // Scheduled by a task that was still running when the destructor got
+      // called. There might be no thread left to pick this up, so run it
+      // here. Deferred builds are cancelled at this point, so this merely
+      // makes the task release its resources.
+      Lock.unlock();
+      Task();
+      return;
     }
-    CondVar.notify_one();
+    Queue.push_back(std::move(Task));
+    wakeNext();
   }
 
-  void noteBlocked(bool Blocked) {
-    {
-      std::lock_guard<std::mutex> Lock(Mutex);
-      if (!Blocked) {
-        --NumBlocked;
-        return;
-      }
-      ++NumBlocked;
-      spawnThreadIfNeeded();
-    }
-    CondVar.notify_one();
+  void acquireSlot(SlotKind Kind) {
+    std::unique_lock<std::mutex> Lock(Mutex);
+    ++NumWaiting[Kind];
+    SlotCV[Kind].wait(Lock, [&] { return maySlotBeTaken(Kind); });
+    --NumWaiting[Kind];
+    ++NumRunning;
+    wakeNext();
+  }
+
+  void releaseSlot() {
+    std::lock_guard<std::mutex> Lock(Mutex);
+    assert(NumRunning != 0 && "Releasing a slot that has not been taken");
+    --NumRunning;
+    wakeNext();
   }
 };
 } // namespace dependencies
@@ -175,7 +220,10 @@ DependencyScanningService::DependencyScanningService(
             .compute_thread_count());
     ModCacheEntries.OnWaitingForLock =
         [Pool = AsyncCompilePool.get()](bool Blocked) {
-          Pool->noteBlocked(Blocked);
+          if (Blocked)
+            Pool->releaseSlot();
+          else
+            Pool->acquireSlot(AsyncModuleCompilePool::SK_Resume);
         };
   }
 }
@@ -197,4 +245,27 @@ void DependencyScanningService::scheduleAsyncModuleCompile(
     std::function<void()> Compile) {
   assert(AsyncCompilePool && "Service not set up for asynchronous scanning");
   AsyncCompilePool->async(std::move(Compile));
+}
+
+/// The pool the calling thread holds a slot of through a \c ThreadSlot, which
+/// makes nesting these (the tool calling into the worker) hold just one.
+static thread_local AsyncModuleCompilePool *ThreadSlotHeldFor = nullptr;
+
+DependencyScanningService::ThreadSlot::ThreadSlot(
+    DependencyScanningService &Service)
+    : Pool(Service.AsyncCompilePool.get()) {
+  if (Pool == ThreadSlotHeldFor)
+    Pool = nullptr;
+  if (!Pool)
+    return;
+  assert(!ThreadSlotHeldFor && "Thread used by two services at once");
+  Pool->acquireSlot(AsyncModuleCompilePool::SK_Scan);
+  ThreadSlotHeldFor = Pool;
+}
+
+DependencyScanningService::ThreadSlot::~ThreadSlot() {
+  if (!Pool)
+    return;
+  ThreadSlotHeldFor = nullptr;
+  Pool->releaseSlot();
 }

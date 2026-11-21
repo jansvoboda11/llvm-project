@@ -98,10 +98,12 @@ struct DependencyScanningServiceOptions {
   /// \c DependencyActionController, which must stay valid until the service
   /// is destroyed.
   bool AsyncScanModules = false;
-  /// The number of threads that get to compile modules asynchronously at the
-  /// same time, on top of the threads the workers are used from. Threads
-  /// blocked waiting for a module being compiled by another thread don't
-  /// count towards the limit. Zero means one per core.
+  /// The number of threads that get to run at the same time when scanning
+  /// modules asynchronously. This covers both the threads the workers are
+  /// used from and the threads compiling modules: workers called from more
+  /// threads than this wait for their turn, and a thread blocked waiting for
+  /// a module being compiled by another thread lets another one run in its
+  /// place. Zero means one per core.
   unsigned AsyncScanModulesThreads = 0;
   /// The build session timestamp for validate-once-per-build-session logic.
   std::time_t BuildSessionTimestamp; // = std::chrono::system_clock::now();
@@ -132,6 +134,20 @@ public:
   /// as well), but not the service: compiles that have not started by the
   /// time the service gets destroyed are dropped, the rest is waited for.
   void scheduleAsyncModuleCompile(std::function<void()> Compile);
+
+  /// Holds one of the \c AsyncScanModulesThreads slots for the calling
+  /// thread, waiting for one to become available if necessary. All work done
+  /// on behalf of the service from outside of its own threads must be
+  /// covered by one. No-op unless scanning modules asynchronously.
+  class ThreadSlot {
+    AsyncModuleCompilePool *Pool;
+
+  public:
+    explicit ThreadSlot(DependencyScanningService &Service);
+    ~ThreadSlot();
+    ThreadSlot(const ThreadSlot &) = delete;
+    ThreadSlot &operator=(const ThreadSlot &) = delete;
+  };
 
   const DependencyScanningServiceOptions &getOpts() const { return Opts; }
 
