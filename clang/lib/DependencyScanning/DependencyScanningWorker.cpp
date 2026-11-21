@@ -791,6 +791,29 @@ struct SingleTUWithAsyncModuleCompiles : PreprocessOnlyAction {
   bool BeginSourceFileAction(CompilerInstance &CI) override;
 };
 
+/// The module build failures of the compiles an asynchronous compile consists
+/// of. They are shared with all asynchronous compiles, except for those that
+/// happen once the overlay of the scan the compile was scheduled for went away.
+class AsyncModuleBuildFailures : public ModuleBuildFailures {
+  std::shared_ptr<ModuleBuildFailures> Shared;
+  std::function<bool()> IsAbandoned;
+
+public:
+  AsyncModuleBuildFailures(std::shared_ptr<ModuleBuildFailures> Shared,
+                           std::function<bool()> IsAbandoned)
+      : Shared(std::move(Shared)), IsAbandoned(std::move(IsAbandoned)) {}
+
+  bool contains(StringRef ModuleFileName) const override {
+    return Shared->contains(ModuleFileName);
+  }
+
+  void insert(StringRef ModuleFileName) override {
+    // The build may have failed for not seeing the overlay anymore.
+    if (!IsAbandoned())
+      Shared->insert(ModuleFileName);
+  }
+};
+
 /// The asynchronous compile of a module, scheduled by \c AsyncModuleCompile.
 struct AsyncModuleCompileJob {
   DependencyScanningService *Service;
@@ -809,6 +832,8 @@ struct AsyncModuleCompileJob {
   /// Whether the module cache of the instances above discards what they
   /// build.
   std::function<bool()> IsAbandoned;
+  /// Shared with the instances above.
+  std::shared_ptr<ModuleBuildFailures> FailedModules;
   std::string ModuleName;
   std::string PCMPath;
 
@@ -836,12 +861,11 @@ void AsyncModuleCompileJob::run() {
         << "async pcm_compile: " << PCMPath;
     std::unique_ptr<llvm::MemoryBuffer> PCM =
         CompilerInstance::executeModuleCompile(*ModCI2, ModuleName, PCMPath);
-    if (!PCM)
-      return;
     off_t Size;
     time_t ModTime;
-    (void)CompilerInstance::writeCompiledModule(*ModCI2, PCMPath,
-                                                std::move(PCM), Size, ModTime);
+    if (!PCM || !CompilerInstance::writeCompiledModule(
+                    *ModCI2, PCMPath, std::move(PCM), Size, ModTime))
+      FailedModules->insert(PCMPath);
   });
 }
 
@@ -932,9 +956,11 @@ struct AsyncModuleCompile : PPCallbacks {
       llvm::consumeError(std::move(LockErr));
       return;
     }
-    // Someone else is building the PCM right now, or has built it since it
-    // was found to be missing or out of date.
-    if (!Owned || Service.getModuleCacheEntries().isBuilt(ModuleFileName))
+    // Someone else is building the PCM right now, has built it since it was
+    // found to be missing or out of date, or an asynchronous compile failed
+    // to.
+    if (!Owned || Service.getModuleCacheEntries().isBuilt(ModuleFileName) ||
+        Service.getAsyncModuleBuildFailures()->contains(ModuleFileName))
       return;
     // We should build the PCM.
     //
@@ -963,12 +989,23 @@ struct AsyncModuleCompile : PPCallbacks {
     // the number of errors a consumer has seen decides whether executing an
     // action succeeded.
     auto PrescanDC = std::make_unique<DiagnosticConsumer>();
+    // A failed build gets diagnosed by the scan that needs the module.
+    // Compiles that are merely speculative shouldn't try again and again.
+    std::shared_ptr<ModuleBuildFailures> FailedModules =
+        Service.getAsyncModuleBuildFailures();
+    if (IsAbandoned)
+      FailedModules = std::make_shared<AsyncModuleBuildFailures>(
+          std::move(FailedModules), IsAbandoned);
     auto ModCI1 = CI.cloneForModuleCompile(
         SourceLocation(), M, ModuleFileName,
-        CompilerInstance::ThreadSafeCloneConfig(VFS, *PrescanDC, MC));
+        CompilerInstance::ThreadSafeCloneConfig(VFS, *PrescanDC, MC,
+                                                /*ModuleDepCollector=*/nullptr,
+                                                FailedModules));
     auto ModCI2 = CI.cloneForModuleCompile(
         SourceLocation(), M, ModuleFileName,
-        CompilerInstance::ThreadSafeCloneConfig(VFS, *DC, std::move(MC)));
+        CompilerInstance::ThreadSafeCloneConfig(VFS, *DC, std::move(MC),
+                                                /*ModuleDepCollector=*/nullptr,
+                                                FailedModules));
 
     auto Job = std::make_unique<AsyncModuleCompileJob>();
     Job->Service = &Service;
@@ -980,6 +1017,7 @@ struct AsyncModuleCompile : PPCallbacks {
     Job->ModController = Controller.clone();
     Job->Layers = Layers;
     Job->IsAbandoned = std::move(IsAbandoned);
+    Job->FailedModules = std::move(FailedModules);
     Job->ModuleName = M->getTopLevelModuleName().str();
     Job->PCMPath = ModuleFileName.str().str();
 

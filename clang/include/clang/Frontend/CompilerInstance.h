@@ -14,6 +14,7 @@
 #include "clang/Basic/SourceManager.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Frontend/CompilerInvocation.h"
+#include "clang/Frontend/ModuleBuildFailures.h"
 #include "clang/Frontend/PCHContainerOperations.h"
 #include "clang/Frontend/Utils.h"
 #include "clang/Lex/DependencyDirectivesScanner.h"
@@ -171,13 +172,13 @@ class CompilerInstance : public ModuleLoader {
 
   std::vector<std::shared_ptr<DependencyCollector>> DependencyCollectors;
 
-  /// The set of modules that failed to build.
+  /// The module files that failed to build.
   ///
-  /// This value will be passed among all of the compiler instances created
-  /// to (re)build modules, so that once a module fails to build anywhere,
-  /// other instances will see that the module has failed and won't try to
-  /// build it again.
-  llvm::StringSet<> FailedModules;
+  /// This is shared among all of the compiler instances created to (re)build
+  /// modules, so that once a module fails to build anywhere, other instances
+  /// will see that the module has failed and won't try to build it again.
+  std::shared_ptr<ModuleBuildFailures> FailedModules =
+      std::make_shared<ModuleBuildFailures>();
 
   /// The set of top-level modules that has already been built on the
   /// fly as part of this overall compilation action.
@@ -926,15 +927,20 @@ public:
     DiagnosticConsumer &DiagConsumer;
     std::shared_ptr<ModuleCache> ModCache;
     std::shared_ptr<ModuleDependencyCollector> ModuleDepCollector;
+    std::shared_ptr<ModuleBuildFailures> FailedModules;
 
   public:
+    /// \param FailedModules The module build failures for the clone to share.
+    /// If null, it starts out with a copy of those of the cloned instance.
     ThreadSafeCloneConfig(
         IntrusiveRefCntPtr<llvm::vfs::FileSystem> VFS,
         DiagnosticConsumer &DiagConsumer, std::shared_ptr<ModuleCache> ModCache,
-        std::shared_ptr<ModuleDependencyCollector> ModuleDepCollector = nullptr)
+        std::shared_ptr<ModuleDependencyCollector> ModuleDepCollector = nullptr,
+        std::shared_ptr<ModuleBuildFailures> FailedModules = nullptr)
         : VFS(std::move(VFS)), DiagConsumer(DiagConsumer),
           ModCache(std::move(ModCache)),
-          ModuleDepCollector(std::move(ModuleDepCollector)) {
+          ModuleDepCollector(std::move(ModuleDepCollector)),
+          FailedModules(std::move(FailedModules)) {
       assert(this->VFS && "Clone config requires non-null VFS");
       assert(this->ModCache && "Clone config requires non-null ModuleCache");
     }
@@ -944,6 +950,9 @@ public:
     std::shared_ptr<ModuleCache> getModuleCache() const { return ModCache; }
     std::shared_ptr<ModuleDependencyCollector> getModuleDepCollector() const {
       return ModuleDepCollector;
+    }
+    std::shared_ptr<ModuleBuildFailures> getFailedModules() const {
+      return FailedModules;
     }
   };
 
@@ -1049,6 +1058,8 @@ public:
   void setBeforeModuleCompile(BeforeModuleCompileFunc Callback) {
     BeforeModuleCompile = std::move(Callback);
   }
+
+  ModuleBuildFailures &getFailedModules() const { return *FailedModules; }
 
   void addDependencyCollector(std::shared_ptr<DependencyCollector> Listener) {
     DependencyCollectors.push_back(std::move(Listener));
