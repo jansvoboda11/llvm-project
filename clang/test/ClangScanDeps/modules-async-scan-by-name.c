@@ -15,16 +15,22 @@
 // RUN:   -log-path=%t/cold.txt > %t/async.json
 // RUN: diff -u %t/sync.json %t/async.json
 
+// "Top" and "Other" get handed over to the asynchronous compiles. "Leaf" has
+// been compiled as an import of "Top" by the time it is asked for.
+// RUN: grep "async scan_by_name: Top" %t/cold.txt | count 1
+// RUN: grep "async scan_by_name: Other" %t/cold.txt | count 1
+// RUN: not grep "async scan_by_name: Leaf" %t/cold.txt
 // All five modules were compiled, none of them by the scan itself.
 // RUN: grep "pcm_compile" %t/cold.txt | count 5
 // RUN: grep "async pcm_compile" %t/cold.txt | count 5
 
-// Nothing gets compiled when the PCMs are up-to-date.
+// Nothing gets compiled (or handed over) when the PCMs are up-to-date.
 // RUN: clang-scan-deps -compilation-database %t/cdb.json -j 2 \
 // RUN:   -async-scan-modules \
 // RUN:   -format experimental-full -module-names=Top,Leaf,Other \
 // RUN:   -log-path=%t/warm.txt > %t/warm.json
 // RUN: diff -u %t/sync.json %t/warm.json
+// RUN: not grep "async scan_by_name" %t/warm.txt
 // RUN: not grep "pcm_compile" %t/warm.txt
 
 // RUN: FileCheck %s < %t/async.json
