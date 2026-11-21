@@ -238,6 +238,8 @@ public:
       return !Entry.Locked || Entry.Generation != CurrentGeneration;
     };
     while (true) {
+      if (IsUnlocked())
+        return llvm::WaitForUnlockResult::Success;
       // The owner of the lock has been scheduled, but did not start yet.
       // Don't wait for a thread to pick it up, run it here.
       if (auto Build = takePendingBuild(Entry, Lock)) {
@@ -257,16 +259,19 @@ public:
         Lock.lock();
         continue;
       }
-      if (IsUnlocked())
-        return llvm::WaitForUnlockResult::Success;
       if (Entries.OnWaitingForLock)
         Entries.OnWaitingForLock(true);
       bool Woken = Entry.CondVar.wait_until(
           Lock, Deadline, [&] { return IsUnlocked() || Entry.PendingBuild; });
-      if (Entries.OnWaitingForLock)
+      if (Entries.OnWaitingForLock) {
+        // The threads making room might need this entry to do so.
+        Lock.unlock();
         Entries.OnWaitingForLock(false);
+        Lock.lock();
+      }
       if (!Woken)
-        return llvm::WaitForUnlockResult::Timeout;
+        return IsUnlocked() ? llvm::WaitForUnlockResult::Success
+                            : llvm::WaitForUnlockResult::Timeout;
     }
   }
 

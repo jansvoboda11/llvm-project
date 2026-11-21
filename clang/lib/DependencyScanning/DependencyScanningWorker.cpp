@@ -1138,6 +1138,7 @@ bool DependencyScanningWorker::computeDependencies(
     DependencyConsumer &DepConsumer, DependencyActionController &Controller,
     DiagnosticConsumer &DiagConsumer,
     IntrusiveRefCntPtr<llvm::vfs::FileSystem> OverlayFS) {
+  DependencyScanningService::ThreadSlot Slot(Service);
   auto FS = makeEffectiveVFS(WorkingDirectory, OverlayFS);
 
   bool Scanned = false;
@@ -1204,15 +1205,19 @@ bool DependencyScanningWorker::computeDependenciesByName(
     DiagnosticConsumer &DiagConsumer, DependencyActionController &Controller,
     llvm::function_ref<std::optional<std::string>()> getNextName,
     DependencyConsumer &DepConsumer) {
-  std::optional<CompilerInstanceWithContext> CIWC =
-      CompilerInstanceWithContext::initializeFromCC1Commandline(
-          *this, CWD, CC1CommandLine, DiagConsumer, std::move(OverlayFS),
-          Controller);
+  std::optional<CompilerInstanceWithContext> CIWC = [&] {
+    DependencyScanningService::ThreadSlot Slot(Service);
+    return CompilerInstanceWithContext::initializeFromCC1Commandline(
+        *this, CWD, CC1CommandLine, DiagConsumer, std::move(OverlayFS),
+        Controller);
+  }();
   if (!CIWC)
     return false;
 
   bool AllScansSucceeded = true;
+  // The client may take its time coming up with the next name.
   while (std::optional<std::string> NextName = getNextName()) {
+    DependencyScanningService::ThreadSlot Slot(Service);
     bool Success =
         CIWC->computeDependencies(*NextName, DepConsumer, Controller);
     DepConsumer.finishQuery(*NextName, Success);
@@ -1227,6 +1232,7 @@ DependencyScanningWorker::computeModuleMapsForModules(
     IntrusiveRefCntPtr<llvm::vfs::FileSystem> OverlayFS,
     DiagnosticConsumer &DiagConsumer, DependencyActionController &Controller,
     ArrayRef<StringRef> ModuleNames) {
+  DependencyScanningService::ThreadSlot Slot(Service);
   std::optional<CompilerInstanceWithContext> CIWC =
       CompilerInstanceWithContext::initializeFromCC1Commandline(
           *this, CWD, CC1CommandLine, DiagConsumer, std::move(OverlayFS),
