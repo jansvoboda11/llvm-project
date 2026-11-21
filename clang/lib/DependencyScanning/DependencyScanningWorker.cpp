@@ -892,7 +892,7 @@ class CompilerInstanceWithContext {
     return CI.createTarget();
   }
 
-  bool prescanModulesAsync(AsyncModuleCompiles &Compiles,
+  void prescanModulesAsync(AsyncModuleCompiles &Compiles,
                            DependencyActionController &Controller) {
     auto ModCache = makeInProcessModuleCache(
         Worker.Service.getModuleCacheEntries(), Worker.Service.getLogger());
@@ -904,17 +904,23 @@ class CompilerInstanceWithContext {
     initializeScanCompilerInstance(PrescanCI, ScanFS, &DiagConsumer,
                                    Worker.Service, Worker.DepFS);
 
-    // FIXME: reuse the StableDirs/PrebuiltModuleASTMap computed in
-    // initialize().
-    SmallVector<StringRef> PrescanStableDirs = getInitialStableDirs(PrescanCI);
-    if (!computePrebuiltModulesASTMap(PrescanCI, PrescanStableDirs))
-      return false;
+    // The invocation is a copy of the one of the scan instance, which already
+    // got the prebuilt module files from the PCH (if any) added to it by
+    // computePrebuiltModulesASTMap().
 
     if (PrescanCI.getFrontendOpts().ProgramAction == frontend::GeneratePCH)
       PrescanCI.getLangOpts().CompilingPCH = true;
 
     runTUModulePrescan(PrescanCI, Worker.Service, Controller, Compiles);
-    return true;
+  }
+
+  /// Whether modules can be compiled asynchronously on behalf of this scan.
+  bool canPrescanModulesAsync() const {
+    if (!Worker.Service.getOpts().AsyncScanModules)
+      return false;
+    // There is nothing to compile without implicitly-built modules.
+    const LangOptions &LangOpts = OriginalInvocation->getLangOpts();
+    return LangOpts.Modules && LangOpts.ImplicitModules;
   }
 
 public:
@@ -1074,10 +1080,9 @@ public:
     auto &CI = *CIPtr;
 
     std::optional<AsyncModuleCompiles> AsyncCompiles;
-    if (Worker.Service.getOpts().AsyncScanModules) {
+    if (canPrescanModulesAsync()) {
       AsyncCompiles.emplace();
-      if (!prescanModulesAsync(*AsyncCompiles, Controller))
-        return nullptr;
+      prescanModulesAsync(*AsyncCompiles, Controller);
     }
 
     auto MDC = initializeScanInstanceDependencyCollector(
