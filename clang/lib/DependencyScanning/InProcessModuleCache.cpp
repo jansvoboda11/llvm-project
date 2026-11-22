@@ -62,6 +62,40 @@ bool ModuleCacheEntries::isBuilt(StringRef Filename) {
          Entry->State == ModuleCacheEntry::S_Flushed;
 }
 
+bool ModuleCacheEntries::beginWaiting(uint64_t Waiter,
+                                      ModuleCacheEntry &Entry) {
+  std::lock_guard<std::mutex> Lock(WaitGraphMutex);
+  // Follow the chain of owners waiting for other locks. Whenever a cycle is
+  // about to form, the edge closing it is always the one being added: every
+  // other waiter passed this check when it started waiting, and owners that
+  // acquire a lock later are not waiting at that point.
+  const ModuleCacheEntry *Current = &Entry;
+  for (size_t Steps = 0, MaxSteps = Waiting.size() + 1; Steps != MaxSteps;
+       ++Steps) {
+    uint64_t Owner = Current->Owner;
+    if (Owner == 0)
+      break;
+    if (Owner == Waiter)
+      return false;
+    auto It = Waiting.find(Owner);
+    if (It == Waiting.end())
+      break;
+    Current = It->second;
+  }
+  Waiting[Waiter] = &Entry;
+  return true;
+}
+
+void ModuleCacheEntries::endWaiting(uint64_t Waiter) {
+  std::lock_guard<std::mutex> Lock(WaitGraphMutex);
+  Waiting.erase(Waiter);
+}
+
+void ModuleCacheEntries::setOwner(ModuleCacheEntry &Entry, uint64_t Owner) {
+  std::lock_guard<std::mutex> Lock(WaitGraphMutex);
+  Entry.Owner = Owner;
+}
+
 ModuleCacheMapEntry &
 ModuleCacheEntries::getOrCreateMapEntry(StringRef Filename) {
   std::lock_guard<std::mutex> Lock(Mutex);
@@ -211,11 +245,15 @@ public:
 class ReaderWriterLock : public llvm::AdvisoryLock {
   ModuleCacheEntries &Entries;
   ModuleCacheEntry &Entry;
+  /// Identifies the module cache instance (i.e. the chain of nested module
+  /// compiles) this lock was requested by.
+  uint64_t OwnerID;
   std::optional<unsigned> OwnedGeneration;
 
 public:
-  ReaderWriterLock(ModuleCacheEntries &Entries, ModuleCacheEntry &Entry)
-      : Entries(Entries), Entry(Entry) {}
+  ReaderWriterLock(ModuleCacheEntries &Entries, ModuleCacheEntry &Entry,
+                   uint64_t OwnerID)
+      : Entries(Entries), Entry(Entry), OwnerID(OwnerID) {}
 
   Expected<bool> tryLock() override {
     std::lock_guard<std::mutex> Lock(Entry.Mutex);
@@ -223,6 +261,7 @@ public:
       return false;
     Entry.Locked = true;
     OwnedGeneration = Entry.Generation;
+    Entries.setOwner(Entry, OwnerID);
     return true;
   }
 
@@ -240,6 +279,13 @@ public:
     while (true) {
       if (IsUnlocked())
         return llvm::WaitForUnlockResult::Success;
+      // Waiting for a lock that is (transitively) waiting for us would only
+      // end by timing out. Report the timeout right away. The caller reacts
+      // by taking over the lock and compiling the module itself, at which
+      // point the module build stack of its own chain of compiles is in
+      // charge of diagnosing the cycle in the import graph.
+      if (!Entries.beginWaiting(OwnerID, Entry))
+        return llvm::WaitForUnlockResult::Timeout;
       // The owner of the lock has been scheduled, but did not start yet.
       // Don't wait for a thread to pick it up, run it here.
       if (auto Build = takePendingBuild(Entry, Lock)) {
@@ -256,6 +302,7 @@ public:
         Build = nullptr;
         // Only time spent waiting for someone else counts towards the timeout.
         Deadline = std::chrono::steady_clock::now() + MaxSeconds;
+        Entries.endWaiting(OwnerID);
         Lock.lock();
         continue;
       }
@@ -263,6 +310,10 @@ public:
         Entries.OnWaitingForLock(true);
       bool Woken = Entry.CondVar.wait_until(
           Lock, Deadline, [&] { return IsUnlocked() || Entry.PendingBuild; });
+      // Resuming may block until other threads make room for this one, and
+      // the lock may change hands in the meantime. Don't let that look like
+      // waiting.
+      Entries.endWaiting(OwnerID);
       if (Entries.OnWaitingForLock) {
         // The threads making room might need this entry to do so.
         Lock.unlock();
@@ -280,6 +331,7 @@ public:
       std::lock_guard<std::mutex> Lock(Entry.Mutex);
       Entry.Generation += 1;
       Entry.Locked = false;
+      Entries.setOwner(Entry, 0);
     }
     Entry.CondVar.notify_all();
     return {};
@@ -291,8 +343,10 @@ public:
         std::lock_guard<std::mutex> Lock(Entry.Mutex);
         // Avoid stomping over the state managed by someone else after
         // unsafeUnlock() and successful tryLock().
-        if (*OwnedGeneration == Entry.Generation)
+        if (*OwnedGeneration == Entry.Generation) {
           Entry.Locked = false;
+          Entries.setOwner(Entry, 0);
+        }
       }
       Entry.CondVar.notify_all();
     }
@@ -301,6 +355,8 @@ public:
 
 class InProcessModuleCache : public ModuleCache {
   ModuleCacheEntries &Entries;
+  /// Identifies this instance in the lock wait-for graph.
+  const uint64_t OwnerID;
   const std::function<bool()> IsAbandoned;
 
   // TODO: If we changed the InMemoryModuleCache API and relied on strict
@@ -316,12 +372,12 @@ class InProcessModuleCache : public ModuleCache {
 public:
   InProcessModuleCache(ModuleCacheEntries &Entries, AtomicLineLogger &Logger,
                        std::function<bool()> IsAbandoned)
-      : ModuleCache(Logger), Entries(Entries),
+      : ModuleCache(Logger), Entries(Entries), OwnerID(Entries.makeOwnerID()),
         IsAbandoned(std::move(IsAbandoned)), InMemory(Logger) {}
 
   std::unique_ptr<llvm::AdvisoryLock> getLock(StringRef Filename) override {
     auto &Entry = getOrCreateEntry(Filename);
-    return std::make_unique<ReaderWriterLock>(Entries, Entry);
+    return std::make_unique<ReaderWriterLock>(Entries, Entry, OwnerID);
   }
 
   std::time_t getModuleTimestamp(StringRef Filename) override {
