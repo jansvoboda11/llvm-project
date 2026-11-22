@@ -11,6 +11,7 @@
 
 #include "clang/Basic/AtomicLineLogger.h"
 #include "clang/Serialization/ModuleCache.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/FunctionExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
@@ -37,6 +38,9 @@ struct ModuleCacheEntry {
   std::condition_variable CondVar;
   bool Locked = false;
   unsigned Generation = 0;
+  /// The identifier of the module cache instance that holds the lock, or zero.
+  /// Guarded by \c ModuleCacheEntries::WaitGraphMutex.
+  uint64_t Owner = 0;
 
   std::atomic<std::time_t> Timestamp = 0;
 
@@ -119,6 +123,24 @@ struct ModuleCacheEntries {
   void cancelDeferredBuilds() { DeferredBuildsCancelled = true; }
   bool areDeferredBuildsCancelled() const { return DeferredBuildsCancelled; }
 
+  /// \name Deadlock detection
+  ///
+  /// Each in-process module cache instance is used by one chain of nested
+  /// module compiles at a time: it owns the locks of the modules being
+  /// compiled and waits for at most one lock owned by another chain. Chains
+  /// waiting for each other (which happens when the module import graph has a
+  /// cycle) would only get unstuck by the lock timeout, so the wait-for graph
+  /// is tracked here and waiting is refused if it would close a cycle.
+  /// @{
+  uint64_t makeOwnerID() { return NextOwnerID.fetch_add(1); }
+
+  /// Registers that \p Waiter is about to wait for the lock on \p Entry.
+  /// \returns false (and registers nothing) if that would deadlock.
+  bool beginWaiting(uint64_t Waiter, ModuleCacheEntry &Entry);
+  void endWaiting(uint64_t Waiter);
+  void setOwner(ModuleCacheEntry &Entry, uint64_t Owner);
+  /// @}
+
 private:
   /// Flushes a single cache entry.
   static void flushEntry(StringRef Path, ModuleCacheEntry &Entry,
@@ -133,6 +155,10 @@ private:
   bool StopFlushing = false;
   std::thread Flusher;
 
+  std::mutex WaitGraphMutex;
+  /// Maps the waiting module cache instances to the entry they wait for.
+  llvm::DenseMap<uint64_t, ModuleCacheEntry *> Waiting;
+  std::atomic<uint64_t> NextOwnerID = 1;
   std::atomic<bool> DeferredBuildsCancelled = false;
 
   mutable std::mutex InvalidatedPathsMutex;
