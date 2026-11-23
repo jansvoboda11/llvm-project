@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Support/LockFileManager.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Config/llvm-config.h" // for LLVM_ON_UNIX
@@ -200,8 +201,9 @@ public:
 
 } // end anonymous namespace
 
-LockFileManager::LockFileManager(StringRef FileName)
-    : FileName(FileName), Owner(OwnerUnknown{}) {}
+LockFileManager::LockFileManager(StringRef FileName, bool DetectDeadlocks)
+    : FileName(FileName), Owner(OwnerUnknown{}),
+      DetectDeadlocks(DetectDeadlocks) {}
 
 Expected<bool> LockFileManager::tryLock() {
   auto BypassSandbox = sys::sandbox::scopedDisable();
@@ -323,6 +325,62 @@ LockFileManager::~LockFileManager() {
   sys::DontRemoveFileOnSignal(UniqueLockFileName);
 }
 
+/// The name of the file a process records the lock file it is waiting for in.
+/// It is named after the process, and lives next to the lock files it waits
+/// for, so that it can be found from any of them.
+static SmallString<128> getWaitRecordName(StringRef LockFileName,
+                                          StringRef HostID, int PID) {
+  SmallString<128> Name = sys::path::parent_path(LockFileName);
+  sys::path::append(Name, HostID + "-" + Twine(PID) + ".lock-waiting");
+  return Name;
+}
+
+/// Atomically replaces the file \p Path with one containing \p Contents.
+static std::error_code writeAtomically(StringRef Path, StringRef Contents) {
+  int FD;
+  SmallString<128> TempPath;
+  if (std::error_code EC =
+          sys::fs::createUniqueFile(Path + "-%%%%%%%%", FD, TempPath))
+    return EC;
+  {
+    raw_fd_ostream Out(FD, /*shouldClose=*/true);
+    Out << Contents;
+    Out.close();
+    if (Out.has_error()) {
+      std::error_code EC = Out.error();
+      Out.clear_error();
+      sys::fs::remove(TempPath);
+      return EC;
+    }
+  }
+  if (std::error_code EC = sys::fs::rename(TempPath, Path)) {
+    sys::fs::remove(TempPath);
+    return EC;
+  }
+  return {};
+}
+
+bool LockFileManager::waitingWouldDeadlock(StringRef LockFileName,
+                                           StringRef HostID, int PID) {
+  // Follow the owners of lock files and the lock files they are waiting for.
+  // The walk is bounded, since other processes may be waiting for each other
+  // in a cycle this process isn't part of.
+  SmallString<128> Current(LockFileName);
+  for (unsigned Steps = 0; Steps != 64; ++Steps) {
+    std::optional<OwnedByAnother> Owner = readLockFile(Current);
+    if (!Owner)
+      return false;
+    if (Owner->OwnerHostName == HostID && Owner->OwnerPID == PID)
+      return true;
+    ErrorOr<std::unique_ptr<MemoryBuffer>> Record = MemoryBuffer::getFile(
+        getWaitRecordName(Current, Owner->OwnerHostName, Owner->OwnerPID));
+    if (!Record)
+      return false;
+    Current = (*Record)->getBuffer();
+  }
+  return false;
+}
+
 WaitForUnlockResult
 LockFileManager::waitForUnlockFor(std::chrono::seconds MaxSeconds) {
   auto BypassSandbox = sys::sandbox::scopedDisable();
@@ -330,6 +388,33 @@ LockFileManager::waitForUnlockFor(std::chrono::seconds MaxSeconds) {
   auto *LockFileOwner = std::get_if<OwnedByAnother>(&Owner);
   assert(LockFileOwner &&
          "waiting for lock to be unlocked without knowing the owner");
+
+  // Record which lock file this process is waiting for, so that others can
+  // tell when waiting for a lock owned by this process would deadlock. The
+  // record is written before looking for a cycle: of the processes closing a
+  // cycle at the same time, the one that writes its record last finds it.
+  SmallString<128> WaitRecordName;
+  llvm::scope_exit RemoveWaitRecord([&] {
+    if (WaitRecordName.empty())
+      return;
+    sys::fs::remove(WaitRecordName);
+    sys::DontRemoveFileOnSignal(WaitRecordName);
+  });
+  SmallString<256> HostID;
+  if (DetectDeadlocks && !getHostID(HostID)) {
+    int PID = sys::Process::getProcessId();
+    SmallString<128> Name = getWaitRecordName(LockFileName, HostID, PID);
+    sys::RemoveFileOnSignal(Name, nullptr);
+    if (!writeAtomically(Name, LockFileName)) {
+      WaitRecordName = std::move(Name);
+      // Waiting for a lock that is (transitively) waiting for us would only
+      // end by timing out. Report the timeout right away.
+      if (waitingWouldDeadlock(LockFileName, HostID, PID))
+        return WaitForUnlockResult::Timeout;
+    } else {
+      sys::DontRemoveFileOnSignal(Name);
+    }
+  }
 
   // Since we don't yet have an event-based method to wait for the lock file,
   // use randomized exponential backoff, similar to Ethernet collision
