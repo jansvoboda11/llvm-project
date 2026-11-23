@@ -7,14 +7,21 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Support/LockFileManager.h"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/Program.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Testing/Support/Error.h"
 #include "llvm/Testing/Support/SupportHelpers.h"
 #include "gtest/gtest.h"
+#include <chrono>
+
+#if LLVM_ON_UNIX
+#include <unistd.h>
+#endif
 
 using namespace llvm;
 using llvm::unittest::TempDir;
@@ -195,5 +202,105 @@ TEST(LockFileManagerTest, LockOwnedByExitedProcessIsReclaimed) {
   // Now that the lock is out of scope, the file should be gone.
   EXPECT_FALSE(sys::fs::exists(FileLock));
 }
+
+#if LLVM_ON_UNIX
+/// Acquires and releases a lock once to find out how this machine identifies
+/// itself in lock files.
+static std::string getHostIDFromLockFile(StringRef Dir) {
+  SmallString<64> File(Dir);
+  sys::path::append(File, "host-id");
+  LockFileManager Locked(File);
+  EXPECT_THAT_EXPECTED(Locked.tryLock(), HasValue(true));
+  ErrorOr<std::unique_ptr<MemoryBuffer>> Contents =
+      MemoryBuffer::getFile(File + ".lock");
+  EXPECT_TRUE(bool(Contents));
+  return Contents ? (*Contents)->getBuffer().split(' ').first.str() : "";
+}
+
+/// Makes the lock of \p File look like it's held by the process \p PID on the
+/// host \p HostID, which is waiting for the lock of \p WaitingFor, if set.
+static void writeLockOfAnotherProcess(StringRef File, StringRef HostID,
+                                      int PID, StringRef WaitingFor = "") {
+  std::error_code EC;
+  {
+    raw_fd_ostream Out((File + ".lock").str(), EC);
+    ASSERT_FALSE(EC);
+    Out << HostID << ' ' << PID;
+  }
+  if (WaitingFor.empty())
+    return;
+  SmallString<64> Record = sys::path::parent_path(File);
+  sys::path::append(Record, HostID + "-" + Twine(PID) + ".lock-waiting");
+  raw_fd_ostream Out(Record, EC);
+  ASSERT_FALSE(EC);
+  Out << WaitingFor << ".lock";
+}
+
+// The lock of "a" is held by another process that's waiting for the lock of
+// "b" we hold. Waiting for "a" would deadlock.
+TEST(LockFileManagerTest, DetectsDeadlock) {
+  TempDir Dir("LockFileManagerTestDir", /*Unique*/ true);
+  std::string HostID = getHostIDFromLockFile(Dir.path());
+  SmallString<64> A(Dir.path()), B(Dir.path());
+  sys::path::append(A, "a");
+  sys::path::append(B, "b");
+  // The parent of this process is alive, and isn't this process.
+  writeLockOfAnotherProcess(A, HostID, getppid(), B);
+
+  LockFileManager LockedB(B);
+  ASSERT_THAT_EXPECTED(LockedB.tryLock(), HasValue(true));
+
+  LockFileManager LockedA(A, /*DetectDeadlocks=*/true);
+  ASSERT_THAT_EXPECTED(LockedA.tryLock(), HasValue(false));
+  auto Start = std::chrono::steady_clock::now();
+  EXPECT_EQ(LockedA.waitForUnlockFor(std::chrono::hours(1)),
+            WaitForUnlockResult::Timeout);
+  EXPECT_LT(std::chrono::steady_clock::now() - Start, std::chrono::minutes(1));
+
+  // This process isn't waiting anymore.
+  SmallString<64> Record(Dir.path());
+  sys::path::append(Record, HostID + "-" +
+                                Twine(sys::Process::getProcessId()) +
+                                ".lock-waiting");
+  EXPECT_FALSE(sys::fs::exists(Record));
+}
+
+// The lock of "a" is held by another process that isn't waiting. Waiting for
+// "a" is fine.
+TEST(LockFileManagerTest, WaitsForOwnerThatIsNotWaiting) {
+  TempDir Dir("LockFileManagerTestDir", /*Unique*/ true);
+  std::string HostID = getHostIDFromLockFile(Dir.path());
+  SmallString<64> A(Dir.path());
+  sys::path::append(A, "a");
+  writeLockOfAnotherProcess(A, HostID, getppid());
+
+  LockFileManager LockedA(A, /*DetectDeadlocks=*/true);
+  ASSERT_THAT_EXPECTED(LockedA.tryLock(), HasValue(false));
+  auto Start = std::chrono::steady_clock::now();
+  EXPECT_EQ(LockedA.waitForUnlockFor(std::chrono::seconds(1)),
+            WaitForUnlockResult::Timeout);
+  EXPECT_GE(std::chrono::steady_clock::now() - Start, std::chrono::seconds(1));
+}
+
+// Without opting into deadlock detection, waiting goes on until the timeout.
+TEST(LockFileManagerTest, IgnoresDeadlockByDefault) {
+  TempDir Dir("LockFileManagerTestDir", /*Unique*/ true);
+  std::string HostID = getHostIDFromLockFile(Dir.path());
+  SmallString<64> A(Dir.path()), B(Dir.path());
+  sys::path::append(A, "a");
+  sys::path::append(B, "b");
+  writeLockOfAnotherProcess(A, HostID, getppid(), B);
+
+  LockFileManager LockedB(B);
+  ASSERT_THAT_EXPECTED(LockedB.tryLock(), HasValue(true));
+
+  LockFileManager LockedA(A);
+  ASSERT_THAT_EXPECTED(LockedA.tryLock(), HasValue(false));
+  auto Start = std::chrono::steady_clock::now();
+  EXPECT_EQ(LockedA.waitForUnlockFor(std::chrono::seconds(1)),
+            WaitForUnlockResult::Timeout);
+  EXPECT_GE(std::chrono::steady_clock::now() - Start, std::chrono::seconds(1));
+}
+#endif
 
 } // end anonymous namespace

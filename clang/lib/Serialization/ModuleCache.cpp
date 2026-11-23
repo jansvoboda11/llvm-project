@@ -292,7 +292,13 @@ public:
 
   std::unique_ptr<llvm::AdvisoryLock>
   getLock(StringRef ModuleFilename) override {
-    return std::make_unique<llvm::LockFileManager>(ModuleFilename);
+    // Each process is a single chain of nested module compiles. A cycle in the
+    // module import graph entered by multiple processes at once would have
+    // them wait for each other's locks until the lock times out. When it is
+    // reported right away, the waiter compiles the module itself and its
+    // module build stack diagnoses the cycle.
+    return std::make_unique<llvm::LockFileManager>(ModuleFilename,
+                                                   /*DetectDeadlocks=*/true);
   }
 
   std::time_t getModuleTimestamp(StringRef ModuleFilename) override {
