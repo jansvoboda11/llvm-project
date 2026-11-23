@@ -36,6 +36,7 @@ class LLVM_ABI LockFileManager : public AdvisoryLock {
     int OwnerPID;
   };
   std::variant<OwnerUnknown, OwnedByUs, OwnedByAnother> Owner;
+  bool DetectDeadlocks;
 
   LockFileManager(const LockFileManager &) = delete;
   LockFileManager &operator=(const LockFileManager &) = delete;
@@ -44,9 +45,18 @@ class LLVM_ABI LockFileManager : public AdvisoryLock {
 
   static bool processStillExecuting(StringRef Hostname, int PID);
 
+  static bool waitingWouldDeadlock(StringRef LockFileName, StringRef HostID,
+                                   int PID);
+
 public:
   /// Does not try to acquire the lock.
-  LockFileManager(StringRef FileName);
+  ///
+  /// \param DetectDeadlocks Whether \c waitForUnlockFor() should report a
+  /// timeout right away if waiting would deadlock, i.e. if the owner of the
+  /// lock is (transitively) waiting for a lock owned by this process. Each
+  /// process opting into this is treated as a single chain of operations
+  /// that waits for at most one lock at a time.
+  LockFileManager(StringRef FileName, bool DetectDeadlocks = false);
 
   /// Tries to acquire the lock without blocking.
   /// \returns true if the lock was successfully acquired, false if the lock is
