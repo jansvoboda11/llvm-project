@@ -46,6 +46,20 @@ ModuleCacheEntries::isDirectoryInvalidated(StringRef Directory) const {
   return InvalidatedPaths.contains(Directory);
 }
 
+bool ModuleCacheEntries::isBuilt(StringRef Filename) {
+  ModuleCacheEntry *Entry;
+  {
+    std::lock_guard<std::mutex> Lock(Mutex);
+    auto It = Map.find(Filename);
+    if (It == Map.end())
+      return false;
+    Entry = It->second.get();
+  }
+  std::lock_guard<std::mutex> Lock(Entry->Mutex);
+  return Entry->State == ModuleCacheEntry::S_Written ||
+         Entry->State == ModuleCacheEntry::S_Flushed;
+}
+
 ModuleCacheEntries::~ModuleCacheEntries() {
   assert(!Flusher.joinable() && "Concurrent flushing was not stopped");
 }

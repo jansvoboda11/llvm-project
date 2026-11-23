@@ -10,6 +10,7 @@
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/DiagnosticFrontend.h"
 #include "clang/Basic/DiagnosticSerialization.h"
+#include "clang/Basic/Stack.h"
 #include "clang/DependencyScanning/DependencyActionController.h"
 #include "clang/DependencyScanning/DependencyConsumer.h"
 #include "clang/DependencyScanning/DependencyScanningFilesystem.h"
@@ -24,9 +25,9 @@
 #include "llvm/Support/AdvisoryLock.h"
 #include "llvm/Support/CrashRecoveryContext.h"
 #include "llvm/Support/VirtualFileSystem.h"
+#include "llvm/Support/thread.h"
 #include "llvm/TargetParser/Host.h"
 #include <mutex>
-#include <thread>
 
 using namespace clang;
 using namespace dependencies;
@@ -517,7 +518,7 @@ class AsyncModuleCompiles {
   std::mutex Mutex;
   bool Stop = false;
   // FIXME: Have the service own a thread pool and use that instead.
-  std::vector<std::thread> Compiles;
+  std::vector<llvm::thread> Compiles;
 
 public:
   /// Registers the module compilation, unless this instance is about to be
@@ -525,7 +526,11 @@ public:
   void add(llvm::unique_function<void()> Compile) {
     std::lock_guard<std::mutex> Lock(Mutex);
     if (!Stop)
-      Compiles.emplace_back(std::move(Compile));
+      Compiles.emplace_back(std::optional<unsigned>(DesiredStackSize),
+                            [Compile = std::move(Compile)]() mutable {
+                              noteBottomOfStack(/*ForceSet=*/true);
+                              Compile();
+                            });
   }
 
   ~AsyncModuleCompiles() {
@@ -533,7 +538,7 @@ public:
       std::lock_guard<std::mutex> Lock(Mutex);
       Stop = true;
     }
-    for (std::thread &Compile : Compiles)
+    for (llvm::thread &Compile : Compiles)
       Compile.join();
   }
 };
@@ -593,16 +598,25 @@ struct AsyncModuleCompile : PPCallbacks {
 
     if (!CI.getASTReader())
       CI.createASTReader();
+    ASTReader &Reader = *CI.getASTReader();
+    serialization::ModuleManager &ModuleMgr = Reader.getModuleManager();
+    unsigned NumModules = ModuleMgr.size();
     SmallVector<ASTReader::ImportedModule, 0> Imported;
     // Only calling ReadASTCore() to avoid the expensive eager deserialization
     // of the clang::Module objects in ReadAST().
     // FIXME: Consider doing this in the new thread depending on how expensive
     // the read turns out to be.
-    switch (CI.getASTReader()->ReadASTCore(
-        ModuleFileName, serialization::MK_ImplicitModule, SourceLocation(),
-        nullptr, Imported, {}, {}, {},
-        ASTReader::ARR_OutOfDate | ASTReader::ARR_Missing |
-            ASTReader::ARR_TreatModuleWithErrorsAsOutOfDate)) {
+    ASTReader::ASTReadResult ReadResult =
+        Reader.ReadASTCore(ModuleFileName, serialization::MK_ImplicitModule,
+                           SourceLocation(), nullptr, Imported, {}, {}, {},
+                           ASTReader::ARR_OutOfDate | ASTReader::ARR_Missing |
+                               ASTReader::ARR_TreatModuleWithErrorsAsOutOfDate);
+    // Unlike ReadAST(), ReadASTCore() leaves the module files it failed to
+    // load registered with the module manager. Remove them, otherwise any
+    // module importing them later would be considered up-to-date.
+    if (ReadResult != ASTReader::Success)
+      ModuleMgr.removeModules(ModuleMgr.begin() + NumModules);
+    switch (ReadResult) {
     case ASTReader::Success:
       // We successfully read a valid, up-to-date PCM.
       // FIXME: This could update the timestamp. Regular calls to
@@ -619,11 +633,18 @@ struct AsyncModuleCompile : PPCallbacks {
       return;
     }
 
-    auto Lock = ModCache.getLock(ModuleFileName);
+    auto MC = makeInProcessModuleCache(Service.getModuleCacheEntries(),
+                                       Service.getLogger());
+    auto Lock = MC->getLock(ModuleFileName);
     bool Owned;
-    llvm::Error LockErr = Lock->tryLock().moveInto(Owned);
-    // Someone else is building the PCM right now.
-    if (!LockErr && !Owned)
+    if (llvm::Error LockErr = Lock->tryLock().moveInto(Owned)) {
+      // Locks are only an optimization. Let the regular scan deal with this.
+      llvm::consumeError(std::move(LockErr));
+      return;
+    }
+    // Someone else is building the PCM right now, or has built it since it
+    // was found to be missing or out of date.
+    if (!Owned || Service.getModuleCacheEntries().isBuilt(ModuleFileName))
       return;
     // We should build the PCM.
     IntrusiveRefCntPtr<llvm::vfs::FileSystem> VFS =
@@ -632,14 +653,17 @@ struct AsyncModuleCompile : PPCallbacks {
     VFS = createVFSFromCompilerInvocation(CI.getInvocation(),
                                           CI.getDiagnostics(), std::move(VFS));
     auto DC = std::make_unique<DiagnosticConsumer>();
-    auto MC = makeInProcessModuleCache(Service.getModuleCacheEntries(),
-                                       Service.getLogger());
-    CompilerInstance::ThreadSafeCloneConfig CloneConfig(std::move(VFS), *DC,
-                                                        std::move(MC));
-    auto ModCI1 = CI.cloneForModuleCompile(SourceLocation(), M, ModuleFileName,
-                                           CloneConfig);
-    auto ModCI2 = CI.cloneForModuleCompile(SourceLocation(), M, ModuleFileName,
-                                           CloneConfig);
+    // Discovering the imports is speculative and may well run into errors
+    // the compile does not. It must not share the consumer with the compile:
+    // the number of errors a consumer has seen decides whether executing an
+    // action succeeded.
+    auto PrescanDC = std::make_unique<DiagnosticConsumer>();
+    auto ModCI1 = CI.cloneForModuleCompile(
+        SourceLocation(), M, ModuleFileName,
+        CompilerInstance::ThreadSafeCloneConfig(VFS, *PrescanDC, MC));
+    auto ModCI2 = CI.cloneForModuleCompile(
+        SourceLocation(), M, ModuleFileName,
+        CompilerInstance::ThreadSafeCloneConfig(VFS, *DC, std::move(MC)));
 
     auto ModController = Controller.clone();
 
@@ -648,18 +672,36 @@ struct AsyncModuleCompile : PPCallbacks {
     // managed by the service, which does outlive the thread.
     Compiles.add([Lock = std::move(Lock), ModCI1 = std::move(ModCI1),
                   ModCI2 = std::move(ModCI2), DC = std::move(DC),
+                  PrescanDC = std::move(PrescanDC),
                   ModController = std::move(ModController), Service = &Service,
-                  Compiles = &Compiles] {
+                  Compiles = &Compiles,
+                  ModuleName = M->getTopLevelModuleName().str(),
+                  PCMPath = ModuleFileName.str().str()] {
       llvm::CrashRecoveryContext CRC;
       (void)CRC.RunSafely([&] {
         // Quickly discovers and compiles modules for the real scan below.
         SingleModuleWithAsyncModuleCompiles Action1(*Service, *ModController,
                                                     *Compiles);
         (void)ModCI1->ExecuteAction(Action1);
-        // The real scan below.
+        // The real scan below. This goes through the same steps as the
+        // synchronous implicit build in CompilerInstance: the PCM is handed
+        // to the module cache (as opposed to being written to disk behind
+        // its back) and gets its timestamp updated, so that other scans can
+        // tell it has been built during this session.
         ModCI2->getPreprocessorOpts().SingleModuleParseMode = false;
-        GenerateModuleFromModuleMapAction Action2;
-        (void)ModCI2->ExecuteAction(Action2);
+        ModuleCache &ModCache = ModCI2->getModuleCache();
+        ModCache.getLogger().log() << "async pcm_compile: " << PCMPath;
+        std::unique_ptr<llvm::MemoryBuffer> PCM =
+            CompilerInstance::executeModuleCompile(*ModCI2, ModuleName,
+                                                   PCMPath);
+        if (!PCM)
+          return;
+        off_t Size;
+        time_t ModTime;
+        if (!ModCache.write(PCMPath, std::move(PCM), Size, ModTime))
+          return;
+        if (ModCI2->getHeaderSearchOpts().ModulesValidateOncePerBuildSession)
+          ModCache.updateModuleTimestamp(PCMPath);
       });
     });
   }

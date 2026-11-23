@@ -981,6 +981,16 @@ public:
                                                     StringRef ModuleFileName,
                                                     CompilerInstance &Instance);
 
+  /// Compile the module \p Instance has been set up for by
+  /// \c cloneForModuleCompile(), on the calling thread. Returns the PCM file
+  /// in a buffer, or nullptr if the compile failed or crashed.
+  ///
+  /// Unlike \c compileModule(), this neither provides a new stack nor reports
+  /// anything to the importing instance.
+  static std::unique_ptr<llvm::MemoryBuffer>
+  executeModuleCompile(CompilerInstance &Instance, StringRef ModuleName,
+                       StringRef ModuleFileName);
+
   ModuleLoadResult loadModule(SourceLocation ImportLoc, ModuleIdPath Path,
                               Module::NameVisibilityKind Visibility,
                               bool IsInclusionDirective) override;
