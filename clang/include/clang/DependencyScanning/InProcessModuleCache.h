@@ -81,6 +81,9 @@ struct ModuleCacheEntries {
   /// Flushes all PCMs built in-process that haven't been flushed yet.
   void flushLeftovers(AtomicLineLogger &Logger);
 
+  /// Whether the PCM \p Filename has been built in this process.
+  bool isBuilt(StringRef Filename);
+
   ~ModuleCacheEntries();
 
 private:
