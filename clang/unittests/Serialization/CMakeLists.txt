@@ -5,6 +5,7 @@ add_clang_unittest(SerializationTests
   NamespaceLookupTest.cpp
   CommentsTest.cpp
   SerializedKindErrorTest.cpp
+  SerializedKindReaderTest.cpp
   PreambleInNamedModulesTest.cpp
   ResolveImportedPathTest.cpp
   LoadSpecLazilyTest.cpp

@@ -6,20 +6,18 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Regression tests for how the AST readers handle a serialized "kind" that is
-// out of range. Each test builds a PCH, rewrites a value's serialized kind to
-// an invalid value in the bitstream, then loads the PCH and checks that the
-// reader stops with a malformed-file error instead of decoding the rest of the
-// corrupted input.
+// Regression test for how ASTRecordReader::readNestedNameSpecifierLoc()
+// handles a serialized kind that is out of range. The test builds a PCH,
+// rewrites the kind to an invalid value in the bitstream, then loads the PCH
+// and checks that the reader stops with a malformed-file error instead of
+// decoding the rest of the corrupted input.
 //
-// The cases cover the readers that decode a serialized kind:
-//   * DeclarationName        - the TableGen-generated reader.
-//   * NestedNameSpecifier    - the hand-written readNestedNameSpecifier().
-//   * NestedNameSpecifierLoc - the hand-written readNestedNameSpecifierLoc().
+// Unlike the readers covered by SerializedKindReaderTest.cpp, this one is not
+// a template over the concrete reader and needs a real ASTReader, hence the
+// round trip through an actual AST file.
 //
 //===----------------------------------------------------------------------===//
 
-#include "clang/AST/DeclarationName.h"
 #include "clang/AST/NestedNameSpecifier.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/DiagnosticOptions.h"
@@ -58,21 +56,11 @@ namespace {
 // ---------------------------------------------------------------------------
 class BitstreamKindFlipper {
 public:
-  enum class Target {
-    // DeclarationName kind in EXPR_CXX_DEPENDENT_SCOPE_DECL_REF.
-    DeclarationName,
-    // NestedNameSpecifier kind in TYPE_DEPENDENT_NAME's qualifier.
-    NestedNameSpecifier,
-    // NestedNameSpecifier kind in EXPR_CXX_DEPENDENT_SCOPE_DECL_REF's
-    // qualifier, which is serialized as a NestedNameSpecifierLoc.
-    NestedNameSpecifierLoc,
-  };
-
   explicit BitstreamKindFlipper(ArrayRef<uint8_t> Bytes)
       : Data(Bytes.begin(), Bytes.end()) {}
 
   // Returns the number of kinds rewritten (0 on a parse error or no match).
-  unsigned flip(Target What, unsigned NewKind) {
+  unsigned flip(unsigned NewKind) {
     BitstreamCursor Stream(Data);
     // Consume the 'CPCH' AST-file magic.
     for (unsigned Want : {'C', 'P', 'C', 'H'}) {
@@ -95,8 +83,7 @@ public:
       }
       if (MaybeEntry->Kind != BitstreamEntry::SubBlock)
         break;
-      if (Error E =
-              enterAndWalk(Stream, MaybeEntry->ID, What, NewKind, Flipped)) {
+      if (Error E = enterAndWalk(Stream, MaybeEntry->ID, NewKind, Flipped)) {
         consumeError(std::move(E));
         break;
       }
@@ -110,42 +97,17 @@ private:
   std::vector<uint8_t> Data;
   BitstreamBlockInfo BlockInfo;
 
-  // Returns the operand index holding the serialized kind to corrupt for the
-  // targeted record, or -1 if this record is not a target.
-  static int matchKind(Target What, uint64_t Code, ArrayRef<uint64_t> V) {
-    switch (What) {
-    case Target::DeclarationName:
-      // DependentScopeDeclRefExpr serializes a DeclarationNameInfo; for an
-      // operator name the DeclarationName kind is operand 7.
-      if (static_cast<serialization::StmtCode>(Code) ==
-              serialization::EXPR_CXX_DEPENDENT_SCOPE_DECL_REF &&
-          V.size() > 7 &&
-          static_cast<DeclarationName::NameKind>(V[7]) ==
-              DeclarationName::CXXOperatorName)
-        return 7;
-      return -1;
-    case Target::NestedNameSpecifier:
-      // DependentNameType serializes a single-level NestedNameSpecifier
-      // qualifier; operand 1 is the depth and operand 2 is the kind.
-      if (static_cast<serialization::TypeCode>(Code) ==
-              serialization::TYPE_DEPENDENT_NAME &&
-          V.size() > 2 && V[1] == 1 &&
-          static_cast<NestedNameSpecifier::Kind>(V[2]) ==
-              NestedNameSpecifier::Kind::Type)
-        return 2;
-      return -1;
-    case Target::NestedNameSpecifierLoc:
-      // DependentScopeDeclRefExpr serializes its qualifier as a
-      // NestedNameSpecifierLoc; operand 2 is the depth and operand 3 is the
-      // kind.
-      if (static_cast<serialization::StmtCode>(Code) ==
-              serialization::EXPR_CXX_DEPENDENT_SCOPE_DECL_REF &&
-          V.size() > 3 && V[2] == 1 &&
-          static_cast<NestedNameSpecifier::Kind>(V[3]) ==
-              NestedNameSpecifier::Kind::Type)
-        return 3;
-      return -1;
-    }
+  // Returns the operand index holding the serialized kind to corrupt, or -1 if
+  // this record is not a target.
+  static int matchKind(uint64_t Code, ArrayRef<uint64_t> V) {
+    // DependentScopeDeclRefExpr serializes its qualifier as a
+    // NestedNameSpecifierLoc; operand 2 is the depth and operand 3 is the kind.
+    if (static_cast<serialization::StmtCode>(Code) ==
+            serialization::EXPR_CXX_DEPENDENT_SCOPE_DECL_REF &&
+        V.size() > 3 && V[2] == 1 &&
+        static_cast<NestedNameSpecifier::Kind>(V[3]) ==
+            NestedNameSpecifier::Kind::Type)
+      return 3;
     return -1;
   }
 
@@ -165,7 +127,7 @@ private:
 
   // Enter the sub-block identified by BlockID (or absorb a BLOCKINFO block) and
   // walk its contents.
-  Error enterAndWalk(BitstreamCursor &Stream, unsigned BlockID, Target What,
+  Error enterAndWalk(BitstreamCursor &Stream, unsigned BlockID,
                      unsigned NewKind, unsigned &Flipped) {
     if (BlockID == bitc::BLOCKINFO_BLOCK_ID) {
       // ReadBlockInfoBlock() enters and consumes the whole block itself.
@@ -192,18 +154,18 @@ private:
       case BitstreamEntry::EndBlock:
         return Error::success();
       case BitstreamEntry::SubBlock:
-        if (Error E = enterAndWalk(Stream, Entry.ID, What, NewKind, Flipped))
+        if (Error E = enterAndWalk(Stream, Entry.ID, NewKind, Flipped))
           return E;
         break;
       case BitstreamEntry::Record:
-        if (Error E = handleRecord(Stream, Entry.ID, What, NewKind, Flipped))
+        if (Error E = handleRecord(Stream, Entry.ID, NewKind, Flipped))
           return E;
         break;
       }
     }
   }
 
-  Error handleRecord(BitstreamCursor &Stream, unsigned AbbrevID, Target What,
+  Error handleRecord(BitstreamCursor &Stream, unsigned AbbrevID,
                      unsigned NewKind, unsigned &Flipped) {
     // We can only capture per-operand bit offsets from unabbreviated records,
     // so decode those by hand below and skip everything else. Our target
@@ -234,7 +196,7 @@ private:
       Offsets.push_back(Off);
       Widths.push_back((unsigned)(Stream.GetCurrentBitNo() - Off));
     }
-    int KindIdx = matchKind(What, *Code, Vals);
+    int KindIdx = matchKind(*Code, Vals);
     // Rewrite only if the original kind occupies exactly one VBR6 chunk
     // (Widths[KindIdx] == 6) and the replacement also fits in one chunk
     // (NewKind < 32, since a VBR6 chunk holds 5 data bits plus a "continue"
@@ -261,7 +223,6 @@ protected:
   // out-of-range value, then compile ConsumerSrc against the corrupted PCH and
   // require the reader to exit with ExpectedMessage.
   void expectRejectedKind(StringRef SeedSrc, StringRef ConsumerSrc,
-                          BitstreamKindFlipper::Target Target,
                           StringRef ExpectedMessage) {
     addFile("seed.h", SeedSrc);
     std::string SeedPath(TestDir.path("seed.h"));
@@ -300,7 +261,7 @@ protected:
       // The flipper keeps its own copy. Unmap the file before rewriting it;
       // Windows cannot truncate a file that still has a mapping open.
       (*Buf).reset();
-      unsigned Flipped = Flipper.flip(Target, OutOfRangeKind);
+      unsigned Flipped = Flipper.flip(OutOfRangeKind);
       ASSERT_GT(Flipped, 0u)
           << "did not find a serialized kind to corrupt; the serialization "
              "layout may have changed";
@@ -358,39 +319,6 @@ private:
   }
 };
 
-// A dependent, base-qualified operator name serializes a DeclarationName with
-// kind CXXOperatorName (6) inside the function-template body.
-TEST_F(SerializedKindErrorTest, OutOfRangeDeclarationNameKindIsRejected) {
-  expectRejectedKind(
-      R"cpp(
-        template <class Base> struct Derived : Base {
-          auto exercise_base_qualified_operator(int x)
-              -> decltype(Base::operator%(x)) {
-            return Base::operator%(x);
-          }
-        };
-        struct ConcreteBase { int operator%(int y) const { return y; } };
-      )cpp",
-      "template struct Derived<ConcreteBase>;\n",
-      BitstreamKindFlipper::Target::DeclarationName,
-      "invalid serialized DeclarationName::NameKind");
-}
-
-// A dependent qualified type (`typename T::type`) serializes a bare
-// NestedNameSpecifier qualifier (kind Type), read by readNestedNameSpecifier().
-TEST_F(SerializedKindErrorTest, OutOfRangeNestedNameSpecifierKindIsRejected) {
-  expectRejectedKind(
-      R"cpp(
-        template <class T> struct X {
-          typename T::nested_type value_from_dependent_qualifier();
-        };
-        struct Concrete { using nested_type = int; };
-      )cpp",
-      "template struct X<Concrete>;\n",
-      BitstreamKindFlipper::Target::NestedNameSpecifier,
-      "invalid serialized NestedNameSpecifier::Kind");
-}
-
 // A dependent name qualified by a template parameter (`T::value`) serializes
 // its qualifier as a NestedNameSpecifierLoc (kind Type), read by
 // readNestedNameSpecifierLoc().
@@ -404,7 +332,6 @@ TEST_F(SerializedKindErrorTest,
         struct ConcreteY { static constexpr int value = 1; };
       )cpp",
       "template struct Y<ConcreteY>;\n",
-      BitstreamKindFlipper::Target::NestedNameSpecifierLoc,
       "invalid serialized NestedNameSpecifier::Kind");
 }
 
