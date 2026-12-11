@@ -57,6 +57,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/ProgramStack.h"
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/SmallVectorMemoryBuffer.h"
 #include "llvm/Support/Threading.h"
@@ -1338,10 +1339,53 @@ public:
 } // namespace
 
 std::unique_ptr<llvm::MemoryBuffer>
+CompilerInstance::executeModuleCompile(CompilerInstance &Instance,
+                                       StringRef ModuleName,
+                                       StringRef ModuleFileName) {
+  PrettyStackTraceBuildModule CrashInfo(ModuleName, ModuleFileName);
+
+  SmallString<0> Buffer;
+  bool Crashed = !llvm::CrashRecoveryContext().RunSafely([&]() {
+    auto OS = std::make_unique<llvm::raw_svector_ostream>(Buffer);
+
+    std::unique_ptr<FrontendAction> Action =
+        std::make_unique<GenerateModuleFromModuleMapAction>(std::move(OS));
+
+    if (auto WrapGenModuleAction = Instance.getGenModuleActionWrapper())
+      Action =
+          WrapGenModuleAction(Instance.getFrontendOpts(), std::move(Action));
+
+    Instance.ExecuteAction(*Action);
+  });
+
+  if (Crashed) {
+    // Clear the ASTConsumer if it hasn't been already, in case it owns streams
+    // that must be closed before clearing output files.
+    Instance.setSema(nullptr);
+    Instance.setASTConsumer(nullptr);
+
+    // Delete any remaining temporary files related to Instance.
+    Instance.clearOutputFiles(/*EraseFiles=*/true);
+    return nullptr;
+  }
+
+  // Unless \p AllowPCMWithCompilerErrors is set, return 'failure' if errors
+  // occurred.
+  if (Instance.getDiagnostics().hasErrorOccurred() &&
+      !Instance.getFrontendOpts().AllowPCMWithCompilerErrors)
+    return nullptr;
+
+  // PCMs don't need to be null-terminated. Since the buffer typically has no
+  // spare capacity, adding the terminator would reallocate and copy it.
+  return std::make_unique<llvm::SmallVectorMemoryBuffer>(
+      std::move(Buffer), Instance.getFrontendOpts().OutputFile,
+      /*RequiresNullTerminator=*/false);
+}
+
+std::unique_ptr<llvm::MemoryBuffer>
 CompilerInstance::compileModule(SourceLocation ImportLoc, StringRef ModuleName,
                                 StringRef ModuleFileName,
                                 CompilerInstance &Instance) {
-  PrettyStackTraceBuildModule CrashInfo(ModuleName, ModuleFileName);
   llvm::TimeTraceScope TimeScope("Module Compile", ModuleName);
 
   // Never compile a module that's already finalized - this would cause the
@@ -1355,29 +1399,17 @@ CompilerInstance::compileModule(SourceLocation ImportLoc, StringRef ModuleName,
   getDiagnostics().Report(ImportLoc, diag::remark_module_build)
       << ModuleName << ModuleFileName;
 
-  SmallString<0> Buffer;
+  std::unique_ptr<llvm::MemoryBuffer> Buffer;
 
   // Execute the action to actually build the module in-place. Use a separate
   // thread so that we get a stack large enough.
   uint64_t ParentTID = llvm::get_threadid();
-  bool Crashed = !llvm::CrashRecoveryContext().RunSafelyOnNewStack(
-      [&]() {
-        getModuleCache().getLogger().log()
-            << "module_compile_thread: parent=" << ParentTID
-            << " pcm_compile: " << ModuleFileName;
-
-        auto OS = std::make_unique<llvm::raw_svector_ostream>(Buffer);
-
-        std::unique_ptr<FrontendAction> Action =
-            std::make_unique<GenerateModuleFromModuleMapAction>(std::move(OS));
-
-        if (auto WrapGenModuleAction = Instance.getGenModuleActionWrapper())
-          Action = WrapGenModuleAction(Instance.getFrontendOpts(),
-                                       std::move(Action));
-
-        Instance.ExecuteAction(*Action);
-      },
-      DesiredStackSize);
+  llvm::runOnNewStack(DesiredStackSize, [&]() {
+    getModuleCache().getLogger().log()
+        << "module_compile_thread: parent=" << ParentTID
+        << " pcm_compile: " << ModuleFileName;
+    Buffer = executeModuleCompile(Instance, ModuleName, ModuleFileName);
+  });
 
   getDiagnostics().Report(ImportLoc, diag::remark_module_build_done)
       << ModuleName;
@@ -1389,36 +1421,13 @@ CompilerInstance::compileModule(SourceLocation ImportLoc, StringRef ModuleName,
   // Propagate the failed modules to the parent instance.
   FailedModules = std::move(Instance.FailedModules);
 
-  if (Crashed) {
-    // Clear the ASTConsumer if it hasn't been already, in case it owns streams
-    // that must be closed before clearing output files.
-    Instance.setSema(nullptr);
-    Instance.setASTConsumer(nullptr);
-
-    // Delete any remaining temporary files related to Instance.
-    Instance.clearOutputFiles(/*EraseFiles=*/true);
-  }
-
   // We've rebuilt a module. If we're allowed to generate or update the global
   // module index, record that fact in the importing compiler instance.
   if (getFrontendOpts().GenerateGlobalModuleIndex) {
     setBuildGlobalModuleIndex(true);
   }
 
-  if (Crashed)
-    return nullptr;
-
-  // Unless \p AllowPCMWithCompilerErrors is set, return 'failure' if errors
-  // occurred.
-  if (Instance.getDiagnostics().hasErrorOccurred() &&
-      !Instance.getFrontendOpts().AllowPCMWithCompilerErrors)
-    return nullptr;
-
-  // PCMs don't need to be null-terminated. Since the buffer typically has no
-  // spare capacity, adding the terminator would reallocate and copy it.
-  return std::make_unique<llvm::SmallVectorMemoryBuffer>(
-      std::move(Buffer), Instance.getFrontendOpts().OutputFile,
-      /*RequiresNullTerminator=*/false);
+  return Buffer;
 }
 
 static OptionalFileEntryRef getPublicModuleMap(FileEntryRef File,
