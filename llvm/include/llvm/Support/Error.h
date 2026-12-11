@@ -14,6 +14,7 @@
 #define LLVM_SUPPORT_ERROR_H
 
 #include "llvm-c/Error.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Config/abi-breaking.h"
 #include "llvm/Support/Compiler.h"
@@ -25,6 +26,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <new>
@@ -175,6 +177,8 @@ class [[nodiscard]] Error {
 
   // wrap needs to be able to steal the payload.
   friend LLVMErrorRef wrap(Error);
+
+  friend std::error_code errorToErrorCode(Error);
 
 protected:
   /// Create a success value. Prefer using 'Error::success()' for readability
@@ -1208,8 +1212,7 @@ private:
 /// std::error_codes.
 class LLVM_ABI ECError : public ErrorInfo<ECError> {
   LLVM_ABI friend Error errorCodeToError(std::error_code);
-
-  void anchor() override;
+  friend Error createFileError(const Twine &, std::error_code);
 
 public:
   void setErrorCode(std::error_code EC) { this->EC = EC; }
@@ -1232,7 +1235,7 @@ protected:
 /// sensible conversion to std::error_code is available, as attempts to convert
 /// to/from this error will result in a fatal error. (i.e. it is a programmatic
 /// error to try to convert such a value).
-LLVM_ABI std::error_code inconvertibleErrorCode();
+LLVM_ABI LLVM_READNONE std::error_code inconvertibleErrorCode();
 
 /// Helper for converting an std::error_code to a Error.
 LLVM_ABI Error errorCodeToError(std::error_code EC);
@@ -1241,7 +1244,24 @@ LLVM_ABI Error errorCodeToError(std::error_code EC);
 ///
 /// This method requires that Err be Error() or an ECError, otherwise it
 /// will trigger a call to abort().
-LLVM_ABI std::error_code errorToErrorCode(Error Err);
+LLVM_ATTRIBUTE_ALWAYS_INLINE inline std::error_code errorToErrorCode(Error Err) {
+  std::unique_ptr<ErrorInfoBase> Payload = Err.takePayload();
+  if (!Payload)
+    return std::error_code();
+  if (!Payload->isA<ErrorList>()) {
+    std::error_code EC = Payload->convertToErrorCode();
+    if (EC == inconvertibleErrorCode())
+      report_fatal_error(Twine(EC.message()));
+    return EC;
+  }
+  std::error_code EC;
+  handleAllErrors(Error(std::move(Payload)), [&](const ErrorInfoBase &EI) {
+    EC = EI.convertToErrorCode();
+  });
+  if (EC == inconvertibleErrorCode())
+    report_fatal_error(Twine(EC.message()));
+  return EC;
+}
 
 /// Helper to get errno as an std::error_code.
 ///
@@ -1359,11 +1379,12 @@ class LLVM_ABI FileError final : public ErrorInfo<FileError> {
 
   friend Error createFileError(const Twine &, Error);
   friend Error createFileError(const Twine &, size_t, Error);
+  friend Error createFileError(const Twine &, std::error_code);
 
 public:
   void log(raw_ostream &OS) const override {
     assert(Err && "Trying to log after takeError().");
-    OS << "'" << FileName << "': ";
+    OS << "'" << getFileName() << "': ";
     if (Line)
       OS << "line " << *Line << ": ";
     Err->log(OS);
@@ -1376,22 +1397,36 @@ public:
     return Msg;
   }
 
-  StringRef getFileName() const { return FileName; }
+  StringRef getFileName() const {
+    return StringRef(FileNameData.get(), FileNameLen);
+  }
 
   Error takeError() { return Error(std::move(Err)); }
 
-  std::error_code convertToErrorCode() const override;
+  std::error_code convertToErrorCode() const override {
+    std::error_code NestedEC = Err->convertToErrorCode();
+    if (NestedEC == inconvertibleErrorCode())
+      return inconvertibleFileErrorCode();
+    return NestedEC;
+  }
 
   // Used by ErrorInfo::classID.
   static char ID;
 
 private:
-  FileError(const Twine &F, std::optional<size_t> LineNum,
-            std::unique_ptr<ErrorInfoBase> E) {
-    assert(E && "Cannot create FileError from Error success value.");
-    FileName = F.str();
-    Err = std::move(E);
-    Line = std::move(LineNum);
+  LLVM_ABI LLVM_READNONE static std::error_code inconvertibleFileErrorCode();
+
+  LLVM_ATTRIBUTE_ALWAYS_INLINE FileError(const Twine &F,
+                                         std::optional<size_t> LineNum,
+                                         std::unique_ptr<ErrorInfoBase> E)
+      : Line(LineNum), Err(std::move(E)) {
+    SmallString<128> Storage;
+    StringRef Name = F.toStringRef(Storage);
+    FileNameLen = Name.size();
+    FileNameData.reset(new char[FileNameLen]);
+    if (FileNameLen)
+      std::memcpy(FileNameData.get(), Name.data(), FileNameLen);
+    assert(Err && "Cannot create FileError from Error success value.");
   }
 
   static Error build(const Twine &F, std::optional<size_t> Line, Error E) {
@@ -1405,7 +1440,8 @@ private:
         std::unique_ptr<FileError>(new FileError(F, Line, std::move(Payload))));
   }
 
-  std::string FileName;
+  std::unique_ptr<char[]> FileNameData;
+  size_t FileNameLen;
   std::optional<size_t> Line;
   std::unique_ptr<ErrorInfoBase> Err;
 };
@@ -1424,8 +1460,11 @@ inline Error createFileError(const Twine &F, size_t Line, Error E) {
 
 /// Concatenate a source file path and/or name with a std::error_code 
 /// to form an Error object.
-inline Error createFileError(const Twine &F, std::error_code EC) {
-  return createFileError(F, errorCodeToError(EC));
+LLVM_ATTRIBUTE_ALWAYS_INLINE inline Error createFileError(const Twine &F,
+                                                      std::error_code EC) {
+  assert(EC && "Cannot create FileError from success value.");
+  return Error(std::unique_ptr<FileError>(new FileError(
+      F, std::nullopt, std::unique_ptr<ECError>(new ECError(EC)))));
 }
 
 /// Concatenate a source file path and/or name with line number and

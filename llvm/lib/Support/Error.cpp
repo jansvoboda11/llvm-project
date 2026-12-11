@@ -53,7 +53,6 @@ static ErrorErrorCategory &getErrorErrorCat() {
 void ErrorInfoBase::anchor() {}
 char ErrorInfoBase::ID = 0;
 char ErrorList::ID = 0;
-void ECError::anchor() {}
 char ECError::ID = 0;
 char StringError::ID = 0;
 char FileError::ID = 0;
@@ -96,12 +95,9 @@ std::error_code llvm::inconvertibleErrorCode() {
                          getErrorErrorCat());
 }
 
-std::error_code FileError::convertToErrorCode() const {
-  std::error_code NestedEC = Err->convertToErrorCode();
-  if (NestedEC == inconvertibleErrorCode())
-    return std::error_code(static_cast<int>(ErrorErrorCode::FileError),
-                           getErrorErrorCat());
-  return NestedEC;
+std::error_code FileError::inconvertibleFileErrorCode() {
+  return std::error_code(static_cast<int>(ErrorErrorCode::FileError),
+                         getErrorErrorCat());
 }
 
 Error llvm::errorCodeToError(std::error_code EC) {
@@ -110,15 +106,6 @@ Error llvm::errorCodeToError(std::error_code EC) {
   return Error(std::make_unique<ECError>(ECError(EC)));
 }
 
-std::error_code llvm::errorToErrorCode(Error Err) {
-  std::error_code EC;
-  handleAllErrors(std::move(Err), [&](const ErrorInfoBase &EI) {
-    EC = EI.convertToErrorCode();
-  });
-  if (EC == inconvertibleErrorCode())
-    report_fatal_error(Twine(EC.message()));
-  return EC;
-}
 
 #if LLVM_ENABLE_ABI_BREAKING_CHECKS
 void Error::fatalUncheckedError() const {
