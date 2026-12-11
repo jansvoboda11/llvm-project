@@ -641,12 +641,17 @@ struct AsyncModuleCompile : PPCallbacks {
     VFS = createVFSFromCompilerInvocation(CI.getInvocation(),
                                           CI.getDiagnostics(), std::move(VFS));
     auto DC = std::make_unique<DiagnosticConsumer>();
-    CompilerInstance::ThreadSafeCloneConfig CloneConfig(std::move(VFS), *DC,
-                                                        std::move(MC));
-    auto ModCI1 = CI.cloneForModuleCompile(SourceLocation(), M, ModuleFileName,
-                                           CloneConfig);
-    auto ModCI2 = CI.cloneForModuleCompile(SourceLocation(), M, ModuleFileName,
-                                           CloneConfig);
+    // Discovering the imports is speculative and may well run into errors
+    // the compile does not. It must not share the consumer with the compile:
+    // the number of errors a consumer has seen decides whether executing an
+    // action succeeded.
+    auto PrescanDC = std::make_unique<DiagnosticConsumer>();
+    auto ModCI1 = CI.cloneForModuleCompile(
+        SourceLocation(), M, ModuleFileName,
+        CompilerInstance::ThreadSafeCloneConfig(VFS, *PrescanDC, MC));
+    auto ModCI2 = CI.cloneForModuleCompile(
+        SourceLocation(), M, ModuleFileName,
+        CompilerInstance::ThreadSafeCloneConfig(VFS, *DC, std::move(MC)));
 
     auto ModController = Controller.clone();
 
@@ -655,6 +660,7 @@ struct AsyncModuleCompile : PPCallbacks {
     // managed by the service, which does outlive the thread.
     Compiles.add([Lock = std::move(Lock), ModCI1 = std::move(ModCI1),
                   ModCI2 = std::move(ModCI2), DC = std::move(DC),
+                  PrescanDC = std::move(PrescanDC),
                   ModController = std::move(ModController), Service = &Service,
                   Compiles = &Compiles,
                   ModuleName = M->getTopLevelModuleName().str(),
