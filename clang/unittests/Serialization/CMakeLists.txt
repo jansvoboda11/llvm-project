@@ -10,6 +10,7 @@ add_clang_unittest(SerializationTests
   ResolveImportedPathTest.cpp
   LoadSpecLazilyTest.cpp
   SourceLocationEncodingTest.cpp
+  ValidateModuleFileTest.cpp
   VarDeclConstantInitTest.cpp
   CLANG_LIBS
   clangAST

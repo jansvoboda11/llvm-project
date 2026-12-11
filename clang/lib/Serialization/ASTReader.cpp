@@ -5206,6 +5206,8 @@ ASTReader::ASTReadResult ASTReader::ReadAST(ModuleFileName FileName,
                                             unsigned ClientLoadCapabilities,
                                             ModuleFile **NewLoadedModuleFile) {
   llvm::TimeTraceScope scope("ReadAST", FileName);
+  assert(!HasValidatedModuleFiles &&
+         "Can't load AST files after validateModuleFile() registered some");
 
   llvm::SaveAndRestore SetCurImportLocRAII(CurrentImportLoc, ImportLoc);
   llvm::SaveAndRestore<std::optional<ModuleKind>> SetCurModuleKindRAII(
@@ -5219,20 +5221,10 @@ ASTReader::ASTReadResult ASTReader::ReadAST(ModuleFileName FileName,
   if (ContextObj)
     PreviousGeneration = incrementGeneration(*ContextObj);
 
-  unsigned NumModules = ModuleMgr.size();
   SmallVector<ImportedModule, 4> Loaded;
-  if (ASTReadResult ReadResult =
-          ReadASTCore(FileName, Type, ImportLoc,
-                      /*ImportedBy=*/nullptr, Loaded, 0, 0, ASTFileSignature(),
-                      ClientLoadCapabilities)) {
-    ModuleMgr.removeModules(ModuleMgr.begin() + NumModules);
-
-    // If we find that any modules are unusable, the global index is going
-    // to be out-of-date. Just remove it.
-    GlobalIndex.reset();
-    ModuleMgr.setGlobalIndex(nullptr);
+  if (ASTReadResult ReadResult = ReadASTCoreOrRollBack(
+          FileName, Type, ImportLoc, Loaded, ClientLoadCapabilities))
     return ReadResult;
-  }
 
   if (NewLoadedModuleFile && !Loaded.empty())
     *NewLoadedModuleFile = Loaded.back().Mod;
@@ -5403,6 +5395,42 @@ ASTReader::ASTReadResult ASTReader::ReadAST(ModuleFileName FileName,
   }
 
   return Success;
+}
+
+ASTReader::ASTReadResult
+ASTReader::validateModuleFile(ModuleFileName FileName, ModuleKind Type,
+                              unsigned ClientLoadCapabilities) {
+  llvm::TimeTraceScope Scope("validateModuleFile", FileName);
+
+  unsigned NumModules = ModuleMgr.size();
+  SmallVector<ImportedModule, 4> Loaded;
+  ASTReadResult ReadResult = ReadASTCoreOrRollBack(
+      FileName, Type, SourceLocation(), Loaded, ClientLoadCapabilities);
+  if (ModuleMgr.size() != NumModules)
+    HasValidatedModuleFiles = true;
+  return ReadResult;
+}
+
+ASTReader::ASTReadResult ASTReader::ReadASTCoreOrRollBack(
+    ModuleFileName FileName, ModuleKind Type, SourceLocation ImportLoc,
+    SmallVectorImpl<ImportedModule> &Loaded, unsigned ClientLoadCapabilities) {
+  unsigned NumModules = ModuleMgr.size();
+  ASTReadResult ReadResult =
+      ReadASTCore(FileName, Type, ImportLoc, /*ImportedBy=*/nullptr, Loaded, 0,
+                  0, ASTFileSignature(), ClientLoadCapabilities);
+  if (ReadResult == Success)
+    return Success;
+
+  // ReadASTCore() leaves the AST files it added registered with the module
+  // manager, even when they failed to load. Remove them, otherwise anything
+  // importing them later would consider them loaded.
+  ModuleMgr.removeModules(ModuleMgr.begin() + NumModules);
+
+  // If we find that any modules are unusable, the global index is going
+  // to be out-of-date. Just remove it.
+  GlobalIndex.reset();
+  ModuleMgr.setGlobalIndex(nullptr);
+  return ReadResult;
 }
 
 static ASTFileSignature readASTFileSignature(StringRef PCH);

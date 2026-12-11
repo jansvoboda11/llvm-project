@@ -512,6 +512,10 @@ private:
   /// The module manager which manages modules and their dependencies
   ModuleManager ModuleMgr;
 
+  /// Whether \c validateModuleFile() left AST files registered with the
+  /// module manager without reading their AST blocks.
+  bool HasValidatedModuleFiles = false;
+
   /// A dummy identifier resolver used to merge TU-scope declarations in
   /// C, for the cases where we don't have a Sema object to provide a real
   /// identifier resolver.
@@ -1535,6 +1539,7 @@ public:
   /// If we have any unloaded specialization for \p D
   bool haveUnloadedSpecializations(const Decl *D) const;
 
+private:
   struct ImportedModule {
     ModuleFile *Mod;
     ModuleFile *ImportedBy;
@@ -1552,8 +1557,12 @@ public:
                             off_t ExpectedSize, time_t ExpectedModTime,
                             ASTFileSignature ExpectedSignature,
                             unsigned ClientLoadCapabilities);
-
-private:
+  /// Calls \c ReadASTCore() for a top-level AST file. On failure, removes the
+  /// AST files it added to the module manager.
+  ASTReadResult ReadASTCoreOrRollBack(ModuleFileName FileName, ModuleKind Type,
+                                      SourceLocation ImportLoc,
+                                      SmallVectorImpl<ImportedModule> &Loaded,
+                                      unsigned ClientLoadCapabilities);
   ASTReadResult ReadControlBlock(ModuleFile &F,
                                  SmallVectorImpl<ImportedModule> &Loaded,
                                  const ModuleFile *ImportedBy,
@@ -1891,6 +1900,24 @@ public:
                         SourceLocation ImportLoc,
                         unsigned ClientLoadCapabilities,
                         ModuleFile **NewLoadedModuleFile = nullptr);
+
+  /// Checks whether the AST file \p FileName and the AST files it imports
+  /// can be loaded, i.e. whether they exist, are up to date and are
+  /// compatible with this reader, without reading their AST blocks. This is
+  /// much cheaper than \c ReadAST().
+  ///
+  /// On failure, the AST files added by this call are removed again, like
+  /// \c ReadAST() does. On success, they stay registered with the module
+  /// manager, so that checking them (or other AST files importing them) again
+  /// is cheap. Since their AST blocks are never read, the reader must not be
+  /// used to load them afterwards: once this call registered an AST file,
+  /// calling \c ReadAST() is not allowed.
+  ///
+  /// \param ClientLoadCapabilities The set of client load-failure
+  /// capabilities, represented as a bitset of the enumerators of
+  /// LoadFailureCapabilities.
+  ASTReadResult validateModuleFile(ModuleFileName FileName, ModuleKind Type,
+                                   unsigned ClientLoadCapabilities);
 
   /// Make the entities in the given module and any of its (non-explicit)
   /// submodules visible to name lookup.

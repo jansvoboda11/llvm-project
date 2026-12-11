@@ -593,14 +593,12 @@ struct AsyncModuleCompile : PPCallbacks {
 
     if (!CI.getASTReader())
       CI.createASTReader();
-    SmallVector<ASTReader::ImportedModule, 0> Imported;
-    // Only calling ReadASTCore() to avoid the expensive eager deserialization
+    // Only validating the PCM to avoid the expensive eager deserialization
     // of the clang::Module objects in ReadAST().
     // FIXME: Consider doing this in the new thread depending on how expensive
     // the read turns out to be.
-    switch (CI.getASTReader()->ReadASTCore(
-        ModuleFileName, serialization::MK_ImplicitModule, SourceLocation(),
-        nullptr, Imported, {}, {}, {},
+    switch (CI.getASTReader()->validateModuleFile(
+        ModuleFileName, serialization::MK_ImplicitModule,
         ASTReader::ARR_OutOfDate | ASTReader::ARR_Missing |
             ASTReader::ARR_TreatModuleWithErrorsAsOutOfDate)) {
     case ASTReader::Success:
